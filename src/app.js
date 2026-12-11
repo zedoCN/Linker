@@ -45,14 +45,14 @@ el('host-form').onsubmit = event => {
   const form = new FormData(event.target);
   action(event.submitter, async () => update(await api('/api/host', {
     relay: form.get('relay').trim(), target: form.get('target').trim(),
-    lifetime_minutes: Number(form.get('lifetime')) || null,
+    lifetime_minutes: Number(form.get('lifetime')) || null, policy: form.get('policy'),
   })));
 };
 el('guest-form').onsubmit = event => {
   event.preventDefault();
   const form = new FormData(event.target);
   action(event.submitter, async () => {
-    update(await api('/api/join', {invite: form.get('invite').trim(), local_port: Number(form.get('port')) || 0}));
+    update(await api('/api/join', {invite: form.get('invite').trim(), local_port: Number(form.get('port')) || 0, policy: form.get('policy')}));
     event.target.reset();
   });
 };
@@ -106,7 +106,9 @@ function update(sample) {
   el('setup').hidden = !!room;
   el('room').hidden = !room;
   el('status').dataset.online = !!room?.online;
-  el('status').lastElementChild.textContent = room ? (room.online ? '通过 QUIC 联机' : '房间连接已断开') : '尚未加入房间';
+  el('status').lastElementChild.textContent = room
+    ? (room.online ? '通过 ' + pathName(room.link.path) + ' 联机' : '房间连接已断开')
+    : '尚未加入房间';
   if (!room) return;
   const host = room.role === 'host';
   el('room-title').textContent = host ? '房主控制台' : '已加入的房间';
@@ -114,10 +116,22 @@ function update(sample) {
   el('host-link').hidden = !host;
   el('invite-controls').hidden = !host;
   el('game-address').value = room.address || '';
-  el('relay-rtt').textContent = milliseconds(room.relay_rtt_ms);
+  el('relay-path').textContent = pathName(room.link.path);
+  el('relay-rtt').textContent = milliseconds(room.link.rtt_ms);
+  if (!el('room-policy').disabled) el('room-policy').value = room.link.policy;
+  const reason = room.link.reason;
+  const detail = reason ? reason + (room.online ? '，已重新接入。若游戏断开，请重新连接。' : '。') : '';
+  el('link-reason').hidden = !detail;
+  if (el('link-reason').textContent !== detail) el('link-reason').textContent = detail;
   members(room);
   draw();
 }
+
+const pathName = path => path === 'quic' ? 'QUIC' : path === 'tcp' ? 'TCP/TLS' : '—';
+el('room-policy').onchange = event => action(event.currentTarget, async () => {
+  await api('/api/policy', {policy: event.currentTarget.value});
+  message('接入策略已更新。');
+});
 
 const milliseconds = value => value == null ? '—' : `${value.toFixed(1)} ms`;
 function members(room) {
@@ -159,7 +173,8 @@ function members(room) {
   for (const [index, member] of room.members.entries()) {
     const row = el('members').rows[index];
     row.cells[2].textContent = milliseconds(member.online ? member.counters.rtt_ms : null);
-    row.cells[3].textContent = milliseconds(member.online ? member.counters.remote_relay_rtt_ms : null);
+    row.cells[3].textContent = member.online && member.counters.remote_relay_path
+      ? pathName(member.counters.remote_relay_path) + ' · ' + milliseconds(member.counters.remote_relay_rtt_ms) : '—';
     row.cells[4].textContent = member.online ? member.counters.connections : '—';
   }
 }
@@ -175,7 +190,7 @@ function values(sample, scope) {
   };
   const upstream = sum(host && scope !== 'host' ? 'received' : 'remote_received');
   const downstream = sum(host && scope !== 'host' ? 'remote_received' : 'received');
-  return {members: active.map(member => member.id).join(','), upstream, downstream,
+  return {members: [room.link.path, ...active.map(member => member.id + ':' + member.counters.remote_relay_path)].join(','), upstream, downstream,
     rtt: active.length === 1 ? active[0].counters.rtt_ms : null};
 }
 

@@ -122,7 +122,14 @@ async fn exercise_room() -> Result<()> {
     );
 
     host.revoke(guest_a.snapshot().id)?;
-    assert!(socket_a.read(&mut response).await.is_err() || !guest_a.snapshot().online);
+    assert!(matches!(socket_a.read(&mut response).await, Ok(0) | Err(_)));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while guest_a.snapshot().online {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?;
+    assert_eq!(guest_a.link_snapshot().reason, Some("房主拒绝了重新接入"));
     assert!(
         RoomGuest::join(Arc::new(Identity::generate()?), &invite, &trust, 0)
             .await
@@ -187,6 +194,7 @@ fn relay_fixture(
 
 #[tokio::test]
 async fn relay_keeps_the_sustained_limit_after_the_initial_burst() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     tokio::time::timeout(Duration::from_secs(10), async {
         let (endpoint, trust) = relay_fixture("127.0.0.1")?;
         let limits = RelayLimits {
@@ -204,8 +212,8 @@ async fn relay_keeps_the_sustained_limit_after_the_initial_burst() -> Result<()>
         let mut received = vec![0; payload.len()];
         let started = tokio::time::Instant::now();
         tokio::try_join!(
-            async { Ok::<(), anyhow::Error>(guest_write.write_all(&payload).await?) },
-            async { Ok::<(), anyhow::Error>(host_read.read_exact(&mut received).await?) },
+            guest_write.write_all(&payload),
+            host_read.read_exact(&mut received),
         )?;
         assert_eq!(payload, received);
         assert!(

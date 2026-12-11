@@ -1,13 +1,14 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use linker::relay::{RelayLimits, serve, server_endpoint};
+use linker::relay::{RelayLimits, certificates, quic_endpoint, serve_mixed, tls_server};
+use tokio::net::TcpListener;
 
-const USAGE: &str = "linker-relay <监听地址> <证书.pem> <私钥.pem> [最大接入数] [单方向每秒字节]";
+const USAGE: &str = "linker-relay <监听地址> <证书.pem> <私钥.pem> [最大接入数] [单方向每秒字节] [--allow-client-cert 证书.pem]...";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     let address = args.next().context(USAGE)?;
     if address == "--help" {
         println!("{USAGE}");
@@ -17,26 +18,43 @@ async fn main() -> Result<()> {
     let cert = PathBuf::from(args.next().context(USAGE)?);
     let key = PathBuf::from(args.next().context(USAGE)?);
     let mut limits = RelayLimits::default();
-    if let Some(connections) = args.next() {
-        limits.connections = connections.to_str().context(USAGE)?.parse()?;
+    if args.peek().is_some_and(|arg| arg != "--allow-client-cert") {
+        limits.connections = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .context(USAGE)?
+            .parse()?;
         ensure!(
             (1..=1024).contains(&limits.connections),
             "最大接入数需在 1 到 1024 之间"
         );
     }
-    if let Some(bandwidth) = args.next() {
-        limits.bytes_per_second_per_direction = bandwidth.to_str().context(USAGE)?.parse()?;
+    if args.peek().is_some_and(|arg| arg != "--allow-client-cert") {
+        limits.bytes_per_second_per_direction = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .context(USAGE)?
+            .parse()?;
         ensure!(
             limits.bytes_per_second_per_direction > 0,
             "单方向每秒字节必须大于零"
         );
     }
-    ensure!(args.next().is_none(), "{USAGE}");
-    let endpoint = server_endpoint(address, &cert, &key)?;
-    println!("Linker QUIC 中继监听 {}", endpoint.local_addr()?);
+    let mut allowlist = Vec::new();
+    while let Some(flag) = args.next() {
+        ensure!(flag == "--allow-client-cert", "{USAGE}");
+        allowlist.extend(certificates(&PathBuf::from(args.next().context(USAGE)?))?);
+    }
+    let tls = tls_server(&cert, &key, &allowlist)?;
+    let endpoint = quic_endpoint(address, tls.clone())?;
+    let listen = endpoint.local_addr()?;
+    let tcp = TcpListener::bind(listen)
+        .await
+        .context("无法监听中继 TCP 地址")?;
+    println!("Linker QUIC 与 TCP/TLS 中继监听 {listen}");
     tokio::select! {
         result = tokio::signal::ctrl_c() => result?,
-        _ = serve(endpoint.clone(), limits) => {}
+        _ = serve_mixed(endpoint.clone(), tcp, tls, limits) => {}
     }
     endpoint.close(0u8.into(), b"shutdown");
     endpoint.wait_idle().await;

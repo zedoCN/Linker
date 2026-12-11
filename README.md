@@ -12,7 +12,7 @@ cargo run --locked
 
 运行后会打印本地地址并打开默认浏览器。使用 `cargo run --locked -- --no-open` 可以手动打开打印的地址。关闭标签页后进程仍在运行，在启动时的终端按 `Ctrl+C` 退出。
 
-当前版本可经 QUIC 中继开房、邀请加入并转发游戏 TCP 连接。房间页可查看流量曲线和延迟。
+当前版本可经中继开房、邀请加入并转发游戏 TCP 连接。每台客户端独立接入，可使用 QUIC 或 TCP/TLS。房间页可查看房间与成员的流量、延迟及接入线路。换线期间游戏可能断开，Linker 恢复接入后可以用原游戏地址重新连接。
 
 ## 旧版 Java
 
@@ -24,7 +24,7 @@ cargo run --locked
 cargo run --locked --bin linker-relay -- 127.0.0.1:7443 relay-cert.pem relay-key.pem
 ```
 
-中继使用 QUIC。测试证书的 SAN 需包含客户端访问的主机名或 IP。末尾可选填最大接入数和每路转发单方向的每秒字节限制。在不同机器测试时，使用测试网络上可达的监听地址和 UDP 端口。
+中继在同一地址和端口同时监听 UDP/QUIC 和 TCP/TLS。测试证书的 SAN 需包含客户端访问的主机名或 IP。末尾可选填最大接入数和每路转发单方向的每秒字节限制。在不同机器测试时，使用测试网络上可达的地址并放通该端口的 UDP 与 TCP。客户端和中继应使用同一版协议。
 
 房主启动客户端并指定中继。私有测试证书的信任锚通过 `--relay-ca` 导入。公开受信的证书可省略该选项。
 
@@ -33,6 +33,25 @@ cargo run --locked -- --relay 127.0.0.1:7443 --relay-ca relay-cert.pem
 ```
 
 在浏览器填写房主游戏服务的地址，例如 `127.0.0.1:25565`，创建房间并复制邀请。加入端启动 Linker 后粘贴邀请，将界面显示的本机地址填进游戏。两端使用私有中继证书时都需要导入相同的信任锚。同一台机器模拟两个客户端时，各自通过 `--identity <独立文件>` 使用不同设备身份。
+
+默认先接入 QUIC，QUIC 接入失败或连续两次探测超时后尝试 TCP/TLS。可在诊断面板切到「仅 TCP」停用本机到中继的 UDP，或切回 UDP 优先以重新试用 QUIC。
+
+### 朋友中继
+
+开放中继允许客户端直接接入，房间仍由房主授权。朋友中继可重复指定 `--allow-client-cert` 添加成员的 Ed25519 自签名客户端证书，两个接入协议共用公钥白名单。每台设备保管自己的准入私钥。
+
+```sh
+cargo run --locked --bin linker-relay -- 127.0.0.1:7443 relay-cert.pem relay-key.pem --allow-client-cert friend-cert.pem
+cargo run --locked -- --relay 127.0.0.1:7443 --relay-ca relay-cert.pem --client-cert friend-cert.pem --client-key friend-key.pem
+```
+
+### 模拟单侧回退
+
+```sh
+cargo test --locked --test failover -- --nocapture
+```
+
+测试在回环网络给 B 侧双向 UDP 注入固定比例的丢包，再完全切断。从断流开始，5 秒内用 B 的新游戏连接通过 TCP/TLS 完成双向收发。A 和另一名访客保持原 QUIC 接入，健康访客的原游戏连接继续收发。
 
 ## 模拟验证 TCP 转发
 

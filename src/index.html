@@ -25,7 +25,10 @@
         <label>中继地址<input name="relay" required placeholder="relay.example.com:7443" autocomplete="off"></label>
         <label>本机游戏地址<input name="target" required value="127.0.0.1:25565" autocomplete="off"></label>
         <details>
-          <summary>邀请设置</summary>
+          <summary>邀请与接入设置</summary>
+          <label>本机接入策略<select name="policy">
+            <option value="auto">自动</option><option value="prefer_udp">优先 UDP</option><option value="tcp_only">仅 TCP</option>
+          </select></label>
           <label>有效期（分钟）<input name="lifetime" type="number" min="1" max="525600" placeholder="留空则在本房间存续时有效"></label>
         </details>
         <button class="primary" type="submit">创建房间</button>
@@ -33,7 +36,10 @@
       <form id="guest-form" hidden>
         <label>邀请码<textarea name="invite" required rows="3" placeholder="粘贴房主发来的邀请码" spellcheck="false"></textarea></label>
         <details>
-          <summary>本地端口设置</summary>
+          <summary>本地端口与接入设置</summary>
+          <label>本机接入策略<select name="policy">
+            <option value="auto">自动</option><option value="prefer_udp">优先 UDP</option><option value="tcp_only">仅 TCP</option>
+          </select></label>
           <label>监听端口<input name="port" type="number" min="0" max="65535" placeholder="自动分配"></label>
         </details>
         <button class="primary" type="submit">加入房间</button>
@@ -68,7 +74,11 @@
       </div>
       <details class="diagnostics">
         <summary>成员与线路诊断</summary>
-        <p>本机到中继 RTT <strong id="relay-rtt">—</strong></p>
+        <p>本机到中继 <strong id="relay-path">—</strong> · RTT <strong id="relay-rtt">—</strong></p>
+        <p id="link-reason" aria-live="polite" hidden></p>
+        <label class="scope">本机接入策略<select id="room-policy">
+          <option value="auto">自动</option><option value="prefer_udp">优先 UDP</option><option value="tcp_only">仅 TCP</option>
+        </select></label>
         <div class="table-wrap">
           <table>
             <thead><tr><th scope="col">成员</th><th scope="col">状态</th><th scope="col">端到端 RTT</th><th scope="col">对端到中继 RTT</th><th scope="col">游戏连接</th><th scope="col">操作</th></tr></thead>

@@ -21,9 +21,8 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use linker::{
     identity::Identity,
-    room::{MemberSnapshot, RoomGuest, RoomHost},
+    room::{LinkSnapshot, MemberSnapshot, RelayOptions, RelayPolicy, RoomGuest, RoomHost},
 };
-use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{Mutex, broadcast},
@@ -39,7 +38,7 @@ struct App {
     cookie_name: String,
     default_relay: String,
     identity: Arc<Identity>,
-    trust: Vec<CertificateDer<'static>>,
+    options: RelayOptions,
     session: Mutex<Session>,
     events: broadcast::Sender<Sample>,
 }
@@ -68,7 +67,7 @@ struct RoomView {
     role: &'static str,
     online: bool,
     address: Option<SocketAddr>,
-    relay_rtt_ms: Option<f64>,
+    link: LinkSnapshot,
     members: Vec<MemberSnapshot>,
 }
 
@@ -78,7 +77,7 @@ pub fn router(
     authority: String,
     default_relay: String,
     identity: Arc<Identity>,
-    trust: Vec<CertificateDer<'static>>,
+    options: RelayOptions,
 ) -> Result<Router> {
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|error| anyhow!("无法生成本地会话：{error}"))?;
@@ -91,7 +90,7 @@ pub fn router(
         authority,
         token: URL_SAFE_NO_PAD.encode(secret),
         identity,
-        trust,
+        options,
         default_relay,
         session: Mutex::new(Session::default()),
         events: broadcast::channel(16).0,
@@ -141,6 +140,7 @@ pub fn router(
         .route("/api/host", post(host))
         .route("/api/join", post(join))
         .route("/api/leave", post(leave))
+        .route("/api/policy", post(policy))
         .route("/api/invite", get(invite))
         .route("/api/invite/rotate", post(rotate_invite))
         .route("/api/invite/disable", post(disable_invite))
@@ -249,9 +249,7 @@ impl Session {
                 role: "host",
                 online: host.online(),
                 address: None,
-                relay_rtt_ms: host
-                    .online()
-                    .then(|| host.relay_rtt().as_secs_f64() * 1000.0),
+                link: host.link_snapshot(),
                 members: host.snapshot(),
             },
             Room::Guest(guest) => {
@@ -260,9 +258,7 @@ impl Session {
                     role: "guest",
                     online: member.online,
                     address: Some(guest.address()),
-                    relay_rtt_ms: member
-                        .online
-                        .then(|| guest.relay_rtt().as_secs_f64() * 1000.0),
+                    link: guest.link_snapshot(),
                     members: vec![member],
                 }
             }
@@ -294,12 +290,16 @@ struct HostRequest {
     relay: String,
     target: SocketAddr,
     lifetime_minutes: Option<u32>,
+    #[serde(default)]
+    policy: RelayPolicy,
 }
 
 #[derive(Deserialize)]
 struct JoinRequest {
     invite: String,
     local_port: u16,
+    #[serde(default)]
+    policy: RelayPolicy,
 }
 
 async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> WebResult {
@@ -314,13 +314,16 @@ async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> Web
             "有效期须为 1 到 525600 分钟".into(),
         ));
     }
-    let room = RoomHost::open(
+    let room = RoomHost::open_with(
         Arc::clone(&app.identity),
         body.relay.trim().to_owned(),
-        &app.trust,
         body.target,
         body.lifetime_minutes
             .map(|minutes| Duration::from_secs(u64::from(minutes) * 60)),
+        RelayOptions {
+            policy: body.policy,
+            ..app.options.clone()
+        },
     )
     .await?;
     session.replace(Some(Room::Host(room)));
@@ -330,11 +333,14 @@ async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> Web
 async fn join(State(app): State<Arc<App>>, Json(body): Json<JoinRequest>) -> WebResult {
     let mut session = app.session.lock().await;
     session.require_idle()?;
-    let room = RoomGuest::join(
+    let room = RoomGuest::join_with(
         Arc::clone(&app.identity),
         &body.invite,
-        &app.trust,
         body.local_port,
+        RelayOptions {
+            policy: body.policy,
+            ..app.options.clone()
+        },
     )
     .await?;
     session.replace(Some(Room::Guest(room)));
@@ -345,6 +351,21 @@ async fn leave(State(app): State<Arc<App>>) -> Response {
     let mut session = app.session.lock().await;
     session.replace(None);
     Json(session.sample()).into_response()
+}
+
+#[derive(Deserialize)]
+struct PolicyRequest {
+    policy: RelayPolicy,
+}
+
+async fn policy(State(app): State<Arc<App>>, Json(body): Json<PolicyRequest>) -> WebResult {
+    let session = app.session.lock().await;
+    match &session.room {
+        Some(Room::Host(room)) => room.set_policy(body.policy),
+        Some(Room::Guest(room)) => room.set_policy(body.policy),
+        None => return Err(WebError::conflict("当前没有联机房间")),
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn invite(State(app): State<Arc<App>>) -> WebResult {

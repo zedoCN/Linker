@@ -9,7 +9,6 @@ use std::{
 };
 
 use anyhow::{Result, bail, ensure};
-use quinn::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -19,13 +18,16 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
 
-use crate::{relay::RelayLink, secure::SecureChannel};
+use crate::{
+    relay::{RelayLink, RelayPath, RelayRead, RelayWrite},
+    secure::SecureChannel,
+};
 
 const CHUNK: usize = 8192;
 const MAX_STREAMS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub(crate) type Channel = SecureChannel<RecvStream, SendStream>;
+pub(crate) type Channel = SecureChannel<RelayRead, RelayWrite>;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Message {
@@ -39,6 +41,7 @@ pub(crate) enum Message {
     Ping {
         id: u64,
         relay_rtt_us: u64,
+        relay_path: RelayPath,
         received: u64,
     },
     Pong(u64),
@@ -53,7 +56,7 @@ pub(crate) async fn receive(channel: &mut Channel) -> Result<Message> {
 }
 
 async fn write(
-    writer: &mut crate::secure::SecureWriter<SendStream>,
+    writer: &mut crate::secure::SecureWriter<RelayWrite>,
     message: &Message,
 ) -> Result<()> {
     timeout(IO_TIMEOUT, writer.send(&postcard::to_stdvec(message)?)).await?
@@ -65,6 +68,7 @@ pub(crate) struct Stats {
     received: AtomicU64,
     rtt_us: AtomicU64,
     remote_relay_rtt_us: AtomicU64,
+    remote_relay_path: AtomicU32,
     remote_received: AtomicU64,
     connections: AtomicU32,
 }
@@ -75,6 +79,7 @@ pub struct Counters {
     pub received: u64,
     pub rtt_ms: Option<f64>,
     pub remote_relay_rtt_ms: Option<f64>,
+    pub remote_relay_path: Option<RelayPath>,
     pub remote_received: Option<u64>,
     pub connections: u32,
 }
@@ -86,6 +91,11 @@ impl Stats {
             received: self.received.load(Relaxed),
             rtt_ms: millis(self.rtt_us.load(Relaxed)),
             remote_relay_rtt_ms: millis(self.remote_relay_rtt_us.load(Relaxed)),
+            remote_relay_path: match self.remote_relay_path.load(Relaxed) {
+                1 => Some(RelayPath::Quic),
+                2 => Some(RelayPath::Tcp),
+                _ => None,
+            },
             remote_received: self.remote_received.load(Relaxed).checked_sub(1),
             connections: self.connections.load(Relaxed),
         }
@@ -110,7 +120,7 @@ impl Drop for Task {
 
 pub(crate) enum SocketSide {
     Host(SocketAddr),
-    Guest(TcpListener),
+    Guest(Arc<TcpListener>),
 }
 
 struct Pipe {
@@ -162,8 +172,12 @@ pub(crate) async fn run(
             }
             message = network_rx.recv() => {
                 match message {
-                    Some(Message::Ping { id, relay_rtt_us, received }) => {
+                    Some(Message::Ping { id, relay_rtt_us, relay_path, received }) => {
                         stats.remote_relay_rtt_us.store(relay_rtt_us, Relaxed);
+                        stats.remote_relay_path.store(match relay_path {
+                            RelayPath::Quic => 1,
+                            RelayPath::Tcp => 2,
+                        }, Relaxed);
                         stats.remote_received.store(received.saturating_add(1), Relaxed);
                         write(&mut writer, &Message::Pong(id)).await?;
                     }
@@ -226,9 +240,10 @@ pub(crate) async fn run(
                     stats.rtt_us.store(0, Relaxed);
                     stats.remote_received.store(0, Relaxed);
                     stats.remote_relay_rtt_us.store(0, Relaxed);
+                    stats.remote_relay_path.store(0, Relaxed);
                 }
                 write(&mut writer, &Message::Ping {
-                    id: next_ping, relay_rtt_us: micros(link.rtt()), received: stats.received.load(Relaxed)
+                    id: next_ping, relay_rtt_us: link.rtt().as_micros() as u64, relay_path: link.path(), received: stats.received.load(Relaxed)
                 }).await?;
                 ping = Some((next_ping, Instant::now()));
                 next_ping = next_ping.wrapping_add(1);
@@ -239,7 +254,7 @@ pub(crate) async fn run(
 
 async fn deliver(
     pipes: &mut HashMap<u32, Pipe>,
-    writer: &mut crate::secure::SecureWriter<SendStream>,
+    writer: &mut crate::secure::SecureWriter<RelayWrite>,
     id: u32,
     data: Option<Vec<u8>>,
 ) -> Result<()> {

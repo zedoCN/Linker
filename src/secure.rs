@@ -159,6 +159,7 @@ async fn read_frame(reader: &mut (impl AsyncRead + Unpin), limit: usize) -> Resu
 async fn write_frame(writer: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
     writer.write_u16(u16::try_from(data.len())?).await?;
     writer.write_all(data).await?;
+    writer.flush().await?;
     Ok(())
 }
 
