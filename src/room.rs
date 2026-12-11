@@ -738,11 +738,19 @@ async fn enter_room(
                 ensure!(ports.len() <= offers.len(), "指定的本地端口多于房间映射数");
                 let mut sockets = Vec::with_capacity(offers.len());
                 for (index, &offer) in offers.iter().enumerate() {
-                    sockets.push(
-                        LocalMapping::bind(offer, ports.get(index).copied().unwrap_or(0))
-                            .await
-                            .with_context(|| format!("映射 {} 无法启动", index + 1))?,
-                    );
+                    let port = ports.get(index).copied().unwrap_or(0);
+                    let socket = LocalMapping::bind(offer, port).await.map_err(|error| {
+                        let position = index + 1;
+                        if error.downcast_ref::<std::io::Error>()
+                            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+                        {
+                            return anyhow::anyhow!(
+                                "映射 {position} 的本地端口 {port} 已被占用，请换个端口或留空自动分配。"
+                            );
+                        }
+                        error.context(format!("映射 {position} 无法启动，请检查本地端口设置。"))
+                    })?;
+                    sockets.push(socket);
                 }
                 Some(sockets)
             }

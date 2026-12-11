@@ -22,7 +22,8 @@
         <button id="show-guest" type="button" aria-pressed="false">加入</button>
       </div>
       <form id="host-form">
-        <label>中继地址<input name="relay" required placeholder="relay.example.com:7443" autocomplete="off"></label>
+        <label>中继地址<input name="relay" required placeholder="relay.example.com:7443" autocomplete="off" aria-describedby="relay-help"></label>
+        <p class="field-hint" id="relay-help">开房需要可用的中继地址。已有邀请码？请选择「加入」。</p>
         <div class="mapping-list">
           <div id="mapping-fields" class="mapping-list"></div>
           <button id="mapping-add" type="button">添加端口映射</button>
@@ -79,6 +80,7 @@
         <h1 id="room-title">联机房间</h1>
         <button id="leave" type="button">离开房间</button>
       </div>
+      <p id="link-reason" class="message" aria-live="polite" hidden></p>
       <div id="host-link" class="action-row" hidden>
         <label>房间邀请<input id="invite-code" readonly placeholder="点击复制邀请"></label>
         <button id="copy-invite" class="primary" type="button">复制邀请</button>
@@ -92,6 +94,7 @@
           <h2>实时流量</h2>
           <label class="scope">查看<select id="scope"></select></label>
         </div>
+        <div class="sample-info"><span id="traffic-direction"></span><span id="sample-time"></span></div>
         <div class="metrics">
           <div><span id="up-label">上行</span><strong id="up-rate">—</strong></div>
           <div><span id="down-label">下行</span><strong id="down-rate">—</strong></div>
@@ -109,13 +112,13 @@
           <div><dt>QUIC 丢包估计</dt><dd id="wire-lost-packets">未知</dd></div>
         </dl>
         <p class="field-hint" id="wire-note"></p>
-        <p id="link-reason" aria-live="polite" hidden></p>
         <label class="scope">本机接入策略<select id="room-policy">
           <option value="auto">自动</option><option value="prefer_udp">优先 UDP</option><option value="tcp_only">仅 TCP</option>
         </select></label>
-        <div class="table-wrap">
+        <p id="member-note" class="field-hint"></p>
+        <div class="table-wrap" id="member-table">
           <table>
-            <thead><tr><th scope="col">成员</th><th scope="col">状态</th><th scope="col">端到端 RTT</th><th scope="col">对端到中继 RTT</th><th scope="col">TCP 连接</th><th scope="col" id="udp-column" hidden>本机 UDP</th><th scope="col">本机映射</th><th scope="col">操作</th></tr></thead>
+            <thead><tr><th scope="col">成员</th><th scope="col">状态</th><th scope="col">端到端 RTT</th><th scope="col">对端到中继 RTT</th><th scope="col">TCP 连接</th><th scope="col" id="udp-column" hidden>本机 UDP</th><th scope="col">本机映射</th><th scope="col" id="member-actions">操作</th></tr></thead>
             <tbody id="members"></tbody>
           </table>
         </div>

@@ -4,10 +4,15 @@ let samples = [];
 let memberTableKey = '';
 let mappingListKey = '';
 let stream;
+let stale = false;
+let sampleTimeout;
+let noticeTimeout;
 
 const MAX_MAPPINGS = 8;
 
 function message(text, error = false) {
+  clearTimeout(noticeTimeout);
+  if (text && !error) noticeTimeout = setTimeout(() => message(''), 4000);
   el('message').textContent = text;
   el('message').hidden = !text;
   el('message').dataset.error = error;
@@ -19,7 +24,9 @@ async function api(path, body) {
   };
   const response = await fetch(path, options);
   if (!response.ok) {
-    let error = '操作失败，请重试。';
+    let error = response.status === 422 && path === '/api/host'
+      ? '请检查每条映射的游戏地址，填写 IP 和端口，例如 127.0.0.1:25565。'
+      : '操作失败，请重试。';
     try { error = (await response.json()).error || error; } catch {}
     throw new Error(error);
   }
@@ -35,6 +42,7 @@ async function action(button, callback) {
 }
 
 function selectMode(host) {
+  message('');
   el('show-host').setAttribute('aria-pressed', host);
   el('show-guest').setAttribute('aria-pressed', !host);
   el('host-form').hidden = !host;
@@ -172,6 +180,11 @@ el('disable').onclick = event => action(event.currentTarget, async () => {
 });
 
 function update(sample) {
+  if (latest && (sample.generation < latest.generation ||
+      (sample.generation === latest.generation && sample.time_ms < latest.time_ms))) return;
+  stale = false;
+  clearTimeout(sampleTimeout);
+  if (sample.room) sampleTimeout = setTimeout(markStale, Math.max(0, sample.time_ms + 3000 - Date.now()));
   if (!latest || sample.generation !== latest.generation) {
     samples = [];
     memberTableKey = '';
@@ -192,6 +205,7 @@ function update(sample) {
     : '尚未加入房间';
   if (!room) return;
   const host = room.role === 'host';
+  el('sample-time').textContent = '更新于 ' + new Date(sample.time_ms).toLocaleTimeString();
   el('room-title').textContent = host ? '房主控制台' : '已加入的房间';
   el('host-link').hidden = !host;
   el('invite-controls').hidden = !host;
@@ -206,9 +220,17 @@ function update(sample) {
     : room.link.path === 'tcp' ? '统计 TCP 套接字字节，含 TLS 记录和握手。' : '';
   if (!el('room-policy').disabled) el('room-policy').value = room.link.policy;
   const reason = room.link.reason;
-  const detail = reason ? reason + (room.online ? '，已重新接入。若游戏断开，请重新连接。' : '。') : '';
+  let detail = reason ? reason + '。' : '';
+  if (reason && room.online) detail += '若游戏断开，请用原地址重新连接。';
+  if (!room.online && reason?.startsWith('未能恢复')) {
+    detail += host ? '请检查中继，离开后重新开房。' : '请确认房主仍在线，离开后重新加入。';
+  }
   el('link-reason').hidden = !detail;
   if (el('link-reason').textContent !== detail) el('link-reason').textContent = detail;
+  el('member-table').hidden = !room.members.length;
+  el('member-note').textContent = room.members.length
+    ? '在实时流量中切换查看范围。' + (host ? '上行和下行以加入者为准。' : '')
+    : '还没有成员加入。复制邀请发给朋友吧。';
   members(room);
   draw();
 }
@@ -249,7 +271,7 @@ function renderMappings(room, host) {
     }
     item.append(row);
     const meta = document.createElement('small');
-    const framing = udp ? `报文上限 ${udp.max_payload} B · 空闲回收 ${udp.idle_seconds} 秒`
+    const framing = udp ? `配置上限 ${udp.max_payload} B · 空闲回收 ${udp.idle_seconds} 秒`
       : `块上限 ${tcp.chunk_bytes} B`;
     const lz4 = config.compression.lz4;
     meta.textContent = `${framing} · ${lz4 ? `LZ4 ≥ ${lz4.min_bytes} B` : '压缩关闭'}`;
@@ -278,7 +300,7 @@ function mappingMetrics(mappings, host) {
     const item = document.createElement('li');
     const label = document.createElement('strong');
     label.textContent = `${(host ? mapping.udp : mapping.offer.udp) ? 'UDP' : 'TCP'} ${index + 1}`;
-    item.append(label, document.createElement('div'), document.createElement('small'));
+    item.append(label, document.createElement('div'), document.createElement('small'), document.createElement('small'));
     list.append(item);
   }
   details.append(summary, list);
@@ -292,6 +314,7 @@ function members(room) {
   if (memberTableKey !== key) {
     memberTableKey = key;
     el('udp-column').hidden = !udp;
+    el('member-actions').hidden = !host;
     const container = el('members');
     container.replaceChildren();
     const select = el('scope');
@@ -299,6 +322,7 @@ function members(room) {
     select.replaceChildren(new Option(host ? '房间总计' : '我的连接', 'all'));
     if (host) select.add(new Option('房主本机', 'host'));
     select.add(new Option('本机中继线路', 'wire'));
+    const headings = [...el('member-table').querySelectorAll('th:not([hidden])')];
     for (const member of room.members) {
       if (host) select.add(new Option(`成员 ${member.id}`, member.id));
       const row = container.insertRow();
@@ -309,7 +333,9 @@ function members(room) {
       row.insertCell();
       if (udp) {
         const cell = row.insertCell();
-        cell.append(document.createElement('div'), document.createElement('small'));
+        cell.className = 'udp-stats';
+        cell.append(document.createElement('div'), document.createElement('small'),
+          document.createElement('small'), document.createElement('small'));
       }
       row.insertCell().append(mappingMetrics(room.mappings, host));
       if (host) {
@@ -323,9 +349,9 @@ function members(room) {
           message('成员已撤销，邀请已轮换。');
         });
         row.insertCell().append(button);
-      } else {
-        row.insertCell().textContent = '—';
       }
+
+      for (const cell of row.cells) cell.dataset.label = headings[cell.cellIndex].textContent;
     }
     if ([...select.options].some(option => option.value === previous)) select.value = previous;
   }
@@ -337,16 +363,22 @@ function members(room) {
     row.cells[4].textContent = member.online ? member.counters.connections : '—';
     if (udp) {
       const {udp_associations, udp_budget, udp_oversize, udp_dropped, udp_rejected} = member.counters;
-      const [active, dropped] = row.cells[5].children;
+      const [active, dropped, queues, tag] = row.cells[5].children;
       const budget = udp_budget == null ? '—' : `${udp_budget} B`;
       active.textContent = member.online ? `关联 ${udp_associations} · 原样报文上限 ${budget}` : '—';
-      dropped.textContent = member.online ? `超限 ${udp_oversize} · 丢弃 ${udp_dropped} · 拒绝 ${udp_rejected}` : '';
+      dropped.textContent = `超限 ${udp_oversize} · 丢弃 ${udp_dropped} · 拒收 ${udp_rejected}`;
+      queues.textContent = `其中发送队列满 ${member.counters.udp_send_full} · 接收队列满 ${member.counters.udp_receive_full}`;
+      tag.textContent = member.counters.circuit_tag ? `诊断编号 ${member.counters.circuit_tag}` : '';
     }
     const mappings = row.querySelector('.mapping-metrics');
     mappings.hidden = !member.online;
     for (const [mapping, item] of [...mappings.querySelectorAll('li')].entries()) {
       const counts = member.counters.mappings[mapping];
-      const [, traffic, codec] = item.children;
+      const [, traffic, codec, limit] = item.children;
+      const config = host ? room.mappings[mapping] : room.mappings[mapping].offer;
+      const budget = member.counters.udp_budget;
+      limit.textContent = config.udp && budget != null
+        ? `本机不压缩时最多发送 ${Math.min(config.udp.max_payload, budget)} B` : '';
       traffic.textContent = counts ? `原始发送 ${formatBytes(counts.tx_input_bytes)} → 编码 ${formatBytes(counts.tx_encoded_bytes)} · 收到 ${formatBytes(counts.rx_payload_bytes)}` : '—';
       codec.textContent = counts ? `压缩 ${counts.compressed_frames} 帧 · 压缩耗时 ${codecTime(counts.compression_ns)} · 解压耗时 ${codecTime(counts.decompression_ns)}` : '';
     }
@@ -369,7 +401,7 @@ function values(sample, scope) {
   };
   const upstream = sum(host && scope !== 'host' ? 'received' : 'remote_received');
   const downstream = sum(host && scope !== 'host' ? 'remote_received' : 'received');
-  return {members: [room.link.path, ...active.map(member => member.id + ':' + member.counters.remote_relay_path)].join(','), upstream, downstream,
+  return {members: [room.link.path, ...active.map(member => [member.id, member.counters.circuit_tag, member.counters.remote_relay_path].join(':'))].join(','), upstream, downstream,
     rtt: active.length === 1 ? active[0].counters.rtt_ms : null};
 }
 
@@ -388,7 +420,12 @@ function draw() {
   const wire = scope === 'wire';
   el('up-label').textContent = el('up-legend').textContent = wire ? '发往中继' : '上行';
   el('down-label').textContent = el('down-legend').textContent = wire ? '来自中继' : '下行';
-  el('rtt-label').textContent = wire ? '本机到中继 RTT' : '端到端 RTT';
+  el('traffic-direction').textContent = wire ? '本机与中继之间的线路流量'
+    : scope === 'host' ? '房主视角 · 上行发往加入者' : '加入者视角 · 上行发往房主';
+  const room = latest.room;
+  const online = room.members.filter(member => member.online).length;
+  const showCount = room.role === 'host' && (scope === 'all' || scope === 'host') && online !== 1;
+  el('rtt-label').textContent = wire ? '到中继的延迟' : showCount ? '在线成员' : '联机延迟';
   const points = [];
   for (let index = 1; index < samples.length; index++) {
     const previous = samples[index - 1];
@@ -402,9 +439,11 @@ function draw() {
     points.push({time: current.time_ms,
       up: delta('upstream'), down: delta('downstream')});
   }
-  el('up-rate').textContent = rate(points.at(-1)?.up);
-  el('down-rate').textContent = rate(points.at(-1)?.down);
-  el('rtt').textContent = milliseconds(values(latest, scope)?.rtt);
+  el('up-rate').textContent = stale ? '—' : rate(points.at(-1)?.up);
+  el('down-rate').textContent = stale ? '—' : rate(points.at(-1)?.down);
+  el('rtt').textContent = stale || !room.online ? '—' : showCount
+    ? String(online)
+    : milliseconds(values(latest, scope)?.rtt);
   const canvas = el('chart');
   canvas.setAttribute('aria-label', wire ? '最近 15 分钟的本机中继线路曲线' : '最近 15 分钟的游戏载荷曲线');
   const width = canvas.clientWidth;
@@ -421,9 +460,11 @@ function draw() {
     ctx.lineTo(width, y);
     ctx.stroke();
   }
-  const ceiling = Math.max(1, ...points.map(point => Math.max(point.up || 0, point.down || 0)));
+  const measured = points.flatMap(point => [point.up, point.down]).filter(value => value != null);
+  const peak = measured.length ? Math.max(...measured) : null;
+  const ceiling = Math.max(1, peak);
   const latestTime = latest.time_ms;
-  const horizon = Math.min(900000, Math.max(30000, latestTime - (points[0]?.time || latestTime)));
+  const horizon = Math.min(900000, Math.max(10000, latestTime - (points[0]?.time || latestTime)));
   for (const [name, color] of [['up', '#70adff'], ['down', '#6fdbb6']]) {
     ctx.strokeStyle = color;
     ctx.fillStyle = color;
@@ -436,12 +477,15 @@ function draw() {
       const x = width - 2 - (latestTime - point.time) / horizon * width;
       const y = height - 2 - point[name] / ceiling * (height - 4);
       if (drawing) ctx.lineTo(x, y);
-      else ctx.moveTo(x, y);
+      else {
+        ctx.moveTo(x, y);
+        ctx.fillRect(x - 1, y - 1, 2, 2);
+      }
       drawing = true;
     }
     ctx.stroke();
   }
-  el('scale').textContent = points.length ? `${horizon < 60000 ? Math.ceil(horizon / 1000) + ' 秒' : Math.ceil(horizon / 60000) + ' 分钟'} · 峰值 ${rate(ceiling)}` : '最近 15 分钟';
+  el('scale').textContent = peak != null ? `${horizon < 60000 ? Math.ceil(horizon / 1000) + ' 秒' : Math.ceil(horizon / 60000) + ' 分钟'} · 峰值 ${rate(peak)}` : '等待流量样本';
 }
 el('scope').onchange = draw;
 window.addEventListener('resize', draw);
@@ -449,17 +493,28 @@ window.addEventListener('resize', draw);
 async function start() {
   const initial = await api('/api/status');
   el('host-form').elements.relay.value = initial.relay;
+  el('relay-help').hidden = !!initial.relay;
   latest = initial.latest;
   samples = initial.history;
   update(latest);
   stream = new EventSource('/api/events');
   stream.onmessage = event => update(JSON.parse(event.data));
-  stream.onerror = () => {
-    el('status').dataset.online = false;
-    el('status').lastElementChild.textContent = '正在重新连接本地界面';
-    for (const id of ['up-rate', 'down-rate', 'rtt', 'wire-sent', 'wire-received']) el(id).textContent = '—';
-    el('wire-lost-packets').textContent = '未知';
-    el('wire-note').textContent = '';
-  };
+  stream.onerror = markStale;
+}
+
+function markStale() {
+  if (stale) return;
+  stale = true;
+  el('status').dataset.online = false;
+  el('status').lastElementChild.textContent = '本地状态未更新';
+  el('sample-time').textContent = '最后更新 ' + new Date(latest.time_ms).toLocaleTimeString();
+  for (const id of ['up-rate', 'down-rate', 'rtt', 'relay-rtt', 'relay-path', 'wire-sent', 'wire-received']) {
+    el(id).textContent = '—';
+  }
+  el('wire-lost-packets').textContent = '未知';
+  el('wire-note').textContent = '';
+  el('link-reason').hidden = true;
+  el('member-table').hidden = true;
+  el('member-note').textContent = '等待本地客户端更新。请确认 Linker 仍在运行。';
 }
 start().catch(error => message(error.message, true));
