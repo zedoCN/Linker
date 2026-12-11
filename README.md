@@ -17,3 +17,11 @@ cargo run --locked
 ## 旧版 Java
 
 [旧版源码](https://github.com/zedoCN/Linker/tree/legacy/java)和 [v2.1 发布包](https://github.com/zedoCN/Linker/releases/tag/jar)仍可访问。
+
+## 启动测试中继
+
+```sh
+cargo run --locked --bin linker-relay -- 127.0.0.1:7443 relay-cert.pem relay-key.pem
+```
+
+中继使用 QUIC，证书需与客户端访问的主机名匹配。末尾可选填最大接入数和每路转发单方向的每秒字节限制。
