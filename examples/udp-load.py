@@ -13,6 +13,7 @@ import struct
 MAGIC = b"LKUP"
 HEADER = struct.Struct("!4s8sII")
 MAX_BYTES = 64 * 1024 * 1024
+DELIVERY_DEADLINES_MS = (50, 100, 200)
 
 
 class Source(asyncio.DatagramProtocol):
@@ -54,7 +55,7 @@ class Source(asyncio.DatagramProtocol):
             self.duplicates += 1
             return
         self.samples[sequence] = (arrived - self.sent[sequence]) * 1000
-        if arrived <= self.deadline:
+        if arrived < self.deadline:
             self.in_window += 1
 
     def error_received(self, _error):
@@ -68,11 +69,12 @@ class Source(asyncio.DatagramProtocol):
             if scheduled >= self.deadline:
                 return
             await asyncio.sleep(max(0, scheduled - clock()))
+            packet = self.packet(sequence)
             now = clock()
             if now >= self.deadline:
                 return
             self.sent.append(now)
-            self.transport.sendto(self.packet(sequence))
+            self.transport.sendto(packet)
             sequence += 1
 
 
@@ -82,9 +84,22 @@ def percentile(samples, fraction):
     return round(samples[math.ceil(len(samples) * fraction) - 1], 3)
 
 
-async def probe(host, port, seconds, pps, sources, size, drain):
+def deadline_delivery(samples, sent):
+    result = {}
+    for deadline in DELIVERY_DEADLINES_MS:
+        received = sum(delay <= deadline for delay in samples)
+        result[str(deadline)] = {
+            "received": received,
+            "percent": round(100 * received / sent, 3) if sent else None,
+        }
+    return result
+
+
+async def probe(host, port, seconds, pps, sources, size, drain, *, start=None, marker=None):
     loop = asyncio.get_running_loop()
-    marker = secrets.token_bytes(8)
+    if marker is None:
+        marker = secrets.token_bytes(8)
+    drain = max(drain, DELIVERY_DEADLINES_MS[-1] / 1000)
     flows = []
     try:
         for index in range(sources):
@@ -93,7 +108,10 @@ async def probe(host, port, seconds, pps, sources, size, drain):
                 remote_addr=(host, port),
             )
             flows.append(flow)
-        start = loop.time() + 0.02
+        if start is None:
+            start = loop.time() + 0.02
+        elif start <= loop.time():
+            raise RuntimeError("UDP sources were not ready before the measurement window")
         for flow in flows:
             flow.deadline = start + seconds
         await asyncio.gather(
@@ -105,6 +123,7 @@ async def probe(host, port, seconds, pps, sources, size, drain):
         in_window = sum(flow.in_window for flow in flows)
         return {
             "seconds": seconds,
+            "drain_ms": round(drain * 1000),
             "sources": sources,
             "size": size,
             "sent": sent,
@@ -117,11 +136,17 @@ async def probe(host, port, seconds, pps, sources, size, drain):
             "rtt_p50_ms": percentile(delays, 0.50),
             "rtt_p95_ms": percentile(delays, 0.95),
             "rtt_max_ms": percentile(delays, 1),
+            "delivery_within_ms": deadline_delivery(delays, sent),
             "duplicate": sum(flow.duplicates for flow in flows),
             "mismatch": sum(flow.mismatches for flow in flows),
             "socket_errors": sum(flow.socket_errors for flow in flows),
             "per_source": [
-                {"sent": len(flow.sent), "received": len(flow.samples)} for flow in flows
+                {
+                    "sent": len(flow.sent),
+                    "received": len(flow.samples),
+                    "delivery_within_ms": deadline_delivery(flow.samples.values(), len(flow.sent)),
+                }
+                for flow in flows
             ],
         }
     finally:
@@ -137,7 +162,7 @@ def main():
     parser.add_argument("--pps", type=int, default=150, help="packets per second per source")
     parser.add_argument("--sources", type=int, default=3)
     parser.add_argument("--size", type=int, default=900)
-    parser.add_argument("--drain-ms", type=int, default=800)
+    parser.add_argument("--drain-ms", type=int, default=800, help="receive grace period (at least 200 ms)")
     args = parser.parse_args()
     if not (
         1 <= args.port <= 65535
