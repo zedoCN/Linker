@@ -299,12 +299,19 @@ impl Drop for ActiveRoute {
 async fn forward(mut recv: RecvStream, mut send: SendStream, bandwidth: u32) -> Result<()> {
     let mut buffer = [0; 8192];
     let max_chunk = buffer.len().min(bandwidth as usize);
-    let mut next_send = Instant::now();
+    let time_for_bytes =
+        |bytes: usize| Duration::from_secs_f64(bytes as f64 / f64::from(bandwidth));
+    let burst = time_for_bytes(max_chunk);
+    let started = Instant::now();
+    let mut next_send = started.checked_sub(burst).unwrap_or(started);
     while let Some(size) = recv.read(&mut buffer[..max_chunk]).await? {
-        sleep_until(next_send).await;
-        let ready = Instant::now();
+        let now = Instant::now();
+        // Retain up to one buffer of idle credit. Timer oversleep does not move the schedule.
+        next_send = next_send.max(now.checked_sub(burst).unwrap_or(now)) + time_for_bytes(size);
+        if next_send > now {
+            sleep_until(next_send).await;
+        }
         send.write_all(&buffer[..size]).await?;
-        next_send = ready + Duration::from_secs_f64(size as f64 / f64::from(bandwidth));
     }
     send.finish()?;
     Ok(())

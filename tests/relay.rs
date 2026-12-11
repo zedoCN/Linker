@@ -14,21 +14,14 @@ async fn relay_carries_authenticated_room_stream_and_requires_trusted_certificat
 }
 
 async fn exercise_relay() -> Result<()> {
-    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["localhost".into()])?;
-    let fixture = tempfile::tempdir()?;
-    let cert_path = fixture.path().join("cert.pem");
-    let key_path = fixture.path().join("key.pem");
-    fs::write(&cert_path, cert.pem())?;
-    fs::write(&key_path, signing_key.serialize_pem())?;
-    let endpoint = server_endpoint("127.0.0.1:0".parse()?, &cert_path, &key_path)?;
+    let (endpoint, trust) = relay_fixture("localhost")?;
     let address = format!("localhost:{}", endpoint.local_addr()?.port());
     let runner = tokio::spawn(serve(endpoint.clone(), RelayLimits::default()));
 
     assert!(RelayLink::connect(&address, &[]).await.is_err());
-    let trust = [cert.der().clone()];
     let mut unversioned = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
     let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert.der().clone())?;
+    roots.add(trust[0].clone())?;
     unversioned.set_default_client_config(quinn::ClientConfig::with_root_certificates(
         std::sync::Arc::new(roots),
     )?);
@@ -76,15 +69,8 @@ async fn exercise_room() -> Result<()> {
         net::{TcpListener, TcpStream},
     };
 
-    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec!["127.0.0.1".into()])?;
-    let fixture = tempfile::tempdir()?;
-    let cert_path = fixture.path().join("cert.pem");
-    let key_path = fixture.path().join("key.pem");
-    fs::write(&cert_path, cert.pem())?;
-    fs::write(&key_path, signing_key.serialize_pem())?;
-    let endpoint = server_endpoint("127.0.0.1:0".parse()?, &cert_path, &key_path)?;
+    let (endpoint, trust) = relay_fixture("127.0.0.1")?;
     let runner = tokio::spawn(serve(endpoint.clone(), RelayLimits::default()));
-    let trust = [cert.der().clone()];
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let target = listener.local_addr()?;
     let game = tokio::spawn(async move {
@@ -181,4 +167,54 @@ async fn exercise_room() -> Result<()> {
     endpoint.close(0u8.into(), b"test done");
     runner.await?;
     Ok(())
+}
+
+fn relay_fixture(
+    name: &str,
+) -> Result<(
+    quinn::Endpoint,
+    [rustls::pki_types::CertificateDer<'static>; 1],
+)> {
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![name.into()])?;
+    let fixture = tempfile::tempdir()?;
+    let cert_path = fixture.path().join("cert.pem");
+    let key_path = fixture.path().join("key.pem");
+    fs::write(&cert_path, cert.pem())?;
+    fs::write(&key_path, signing_key.serialize_pem())?;
+    let endpoint = server_endpoint("127.0.0.1:0".parse()?, &cert_path, &key_path)?;
+    Ok((endpoint, [cert.der().clone()]))
+}
+
+#[tokio::test]
+async fn relay_keeps_the_sustained_limit_after_the_initial_burst() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (endpoint, trust) = relay_fixture("127.0.0.1")?;
+        let limits = RelayLimits {
+            connections: 8,
+            bytes_per_second_per_direction: 64 * 1024,
+        };
+        let runner = tokio::spawn(serve(endpoint.clone(), limits));
+        let address = endpoint.local_addr()?.to_string();
+        let host = RelayLink::connect(&address, &trust).await?;
+        let guest = RelayLink::connect(&address, &trust).await?;
+        let registration = host.register().await?;
+        let ((mut host_read, _host_write), (_guest_read, mut guest_write)) =
+            tokio::try_join!(host.accept(&registration), guest.join(registration.id),)?;
+        let payload = vec![0x37; 32 * 1024];
+        let mut received = vec![0; payload.len()];
+        let started = tokio::time::Instant::now();
+        tokio::try_join!(
+            async { Ok::<(), anyhow::Error>(guest_write.write_all(&payload).await?) },
+            async { Ok::<(), anyhow::Error>(host_read.read_exact(&mut received).await?) },
+        )?;
+        assert_eq!(payload, received);
+        assert!(
+            started.elapsed() >= Duration::from_millis(350),
+            "relay exceeded the configured rate"
+        );
+        endpoint.close(0u8.into(), b"test done");
+        runner.await?;
+        Ok(())
+    })
+    .await?
 }
