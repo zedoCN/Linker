@@ -127,13 +127,86 @@ function localPorts(value) {
   return ports.map(Number);
 }
 
+function syncTraffic(form) {
+  const mode = form.elements.rate_mode.value;
+  for (const block of form.querySelectorAll('[data-paced], [data-auto]')) {
+    block.hidden = block.hasAttribute('data-auto') ? mode !== 'auto' : mode === 'off';
+    const input = block.querySelector('input');
+    if (input) input.disabled = block.hidden;
+  }
+  const cap = form.elements.uplink_kib;
+  if (mode === 'auto' && !cap.value && document.activeElement !== cap) cap.value = '8192';
+  const start = form.elements.start_kib;
+  start.max = cap.value || cap.max;
+  form.elements.min_kib.max = start.value || cap.max;
+}
+
+for (const group of document.querySelectorAll('.traffic-fields')) {
+  group.append(el('traffic-template').content.cloneNode(true));
+  const form = group.closest('form');
+  syncTraffic(form);
+  group.addEventListener('input', event => {
+    if (event.target !== form.elements.uplink_kib || form.elements.uplink_kib.value) syncTraffic(form);
+    if (form.id === 'traffic-form') el('traffic-result').textContent = '尚未应用';
+  });
+  form.addEventListener('reset', () => queueMicrotask(() => syncTraffic(form)));
+  group.addEventListener('invalid', () => { group.closest('details').open = true; }, true);
+}
+
+function trafficOptions(form) {
+  const mode = form.get('rate_mode');
+  return {
+    uplink_kib: mode === 'off' ? null : Number(form.get('uplink_kib')),
+    adaptive: mode === 'auto' ? {
+      min_kib: Number(form.get('min_kib')), start_kib: Number(form.get('start_kib')),
+      target_ms: Number(form.get('target_ms')),
+    } : null,
+    udp_priority: mode === 'off' ? 60 : Number(form.get('udp_priority')),
+    interactive_bytes: Number(form.get('interactive_bytes')),
+  };
+}
+
 function accessOptions(form) {
   return {
     policy: form.get('policy'),
     tcp_links: Number(form.get('tcp_links')) || null,
-    uplink_kib: Number(form.get('uplink_kib')) || null,
+    ...trafficOptions(form),
   };
 }
+
+function editTraffic(policy) {
+  const form = el('traffic-form');
+  const fields = form.elements;
+  fields.rate_mode.value = policy.adaptive ? 'auto' : policy.uplink_kib ? 'fixed' : 'off';
+  fields.uplink_kib.value = policy.uplink_kib ?? (policy.adaptive ? 8192 : '');
+  fields.interactive_bytes.value = policy.interactive_bytes || '';
+  fields.udp_priority.value = policy.udp_priority;
+  for (const key of ['min_kib', 'start_kib', 'target_ms']) {
+    fields[key].value = policy.adaptive?.[key] ?? fields[key].defaultValue;
+  }
+  syncTraffic(form);
+  el('traffic-result').textContent = '';
+}
+
+el('traffic-reset').onclick = () => editTraffic(latest.room.traffic);
+el('traffic-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.target;
+  const button = event.submitter;
+  const draft = trafficOptions(new FormData(form));
+  const generation = latest.generation;
+  button.disabled = true;
+  try {
+    const sample = await api('/api/traffic', {generation, traffic: draft});
+    if (latest.generation !== generation) return;
+    update(sample);
+    el('traffic-result').textContent = '已应用到本机的所有成员通道。';
+  } catch (error) {
+    el('traffic-result').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
 
 el('host-form').onsubmit = event => {
   event.preventDefault();
@@ -199,6 +272,10 @@ function update(sample) {
     mappingListKey = '';
     el('invite-code').value = '';
   }
+  if (sample.room && (sample.generation !== latest?.generation ||
+      JSON.stringify(sample.room.traffic) !== JSON.stringify(latest?.room?.traffic))) {
+    editTraffic(sample.room.traffic);
+  }
   latest = sample;
   if (sample.room && samples.at(-1)?.time_ms !== sample.time_ms) {
     samples.push(sample);
@@ -213,6 +290,9 @@ function update(sample) {
     : '尚未加入房间';
   if (!room) return;
   const host = room.role === 'host';
+  const policy = room.traffic;
+  const mode = policy.adaptive ? '自动调速' : policy.uplink_kib ? '固定上限' : '不限速';
+  el('traffic-summary').textContent = mode + (policy.uplink_kib ? ' · ' + policy.uplink_kib + ' KiB/s' : '') + (policy.interactive_bytes ? ' · 交互优先 ' + policy.interactive_bytes + ' B' : '');
   el('sample-time').textContent = '更新于 ' + new Date(sample.time_ms).toLocaleTimeString();
   el('room-title').textContent = host ? '房主控制台' : '已加入的房间';
   el('host-link').hidden = !host;
@@ -338,7 +418,9 @@ function mappingMetrics(mappings, host) {
   }
   const delivery = document.createElement('small');
   delivery.className = 'probe-delivery';
-  details.append(summary, delivery, list);
+  const feedback = document.createElement('small');
+  feedback.className = 'feedback';
+  details.append(summary, feedback, delivery, list);
   return details;
 }
 
@@ -409,6 +491,16 @@ function members(room) {
     mappings.hidden = !member.online;
     const cap = member.counters.uplink_kib;
     mappings.querySelector('summary').textContent = room.mappings.length + ' 条映射' + (cap ? ' · 上行 ' + cap + ' KiB/s' : '');
+    const {feedback, promoted} = member.counters;
+    const lines = [];
+    if (feedback) {
+      const decision = {sampling: '采样中', idle: '低负载', increase: '提速', decrease: '降速', timeout: '探测超时', hold: '保持'}[feedback.decision];
+      const rate = feedback.delivered_kib_s == null ? '—' : feedback.delivered_kib_s + ' KiB/s';
+      const delay = feedback.queue_ms == null ? '—' : feedback.queue_ms + ' ms';
+      lines.push('自动调速 · ' + decision, '对端实收 ' + rate, 'RTT 增量 ' + delay);
+    }
+    if (room.traffic.interactive_bytes || promoted) lines.push('累计优先发送 ' + promoted + ' 块');
+    mappings.querySelector('.feedback').textContent = lines.join(' · ');
     mappings.querySelector('.probe-delivery').textContent = deliveryNote(member.counters.probe_delivery);
     for (const [mapping, item] of [...mappings.querySelectorAll('li')].entries()) {
       const counts = member.counters.mappings[mapping];
@@ -536,6 +628,7 @@ async function start() {
     field.placeholder = '默认 ' + initial.tcp_links + ' 条';
   }
   latest = initial.latest;
+  if (latest.room) editTraffic(latest.room.traffic);
   samples = initial.history;
   update(latest);
   stream = new EventSource('/api/events');
@@ -555,6 +648,7 @@ function markStale() {
   el('wire-lost-packets').textContent = '未知';
   el('wire-note').textContent = '';
   el('quality-note').hidden = true;
+  el('traffic-summary').textContent = '等待更新';
   el('link-reason').hidden = true;
   el('member-table').hidden = true;
   el('member-note').textContent = '等待本地客户端更新。请确认 Linker 仍在运行。';

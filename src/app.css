@@ -117,3 +117,12 @@ td:has(.mapping-metrics[open]) { min-width: 175px; }
   .metrics strong { overflow-wrap: anywhere; }
   .mapping-address label { min-width: 158px; }
 }
+
+.traffic-panel { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--edge); }
+#traffic-summary { color: var(--blue); margin-left: 6px; font-size: .86rem; }
+.traffic-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 0 12px; }
+.traffic-grid label, .traffic-grid input, .traffic-grid select { min-width: 0; }
+.traffic-fields .field-hint { margin-top: 8px; }
+#traffic-form { gap: 8px; }
+#traffic-form .button-row { margin-top: 4px; }
+.feedback:not(:empty) { margin: 6px 0; color: var(--blue); }
