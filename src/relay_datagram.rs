@@ -1,6 +1,9 @@
 use std::{
     collections::{HashMap, hash_map::Entry},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -26,7 +29,38 @@ const MAX_FRAME: usize = crate::mapping::MAX_UDP_PAYLOAD as usize
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Id = [u8; ID_LEN];
-type Routes = Arc<Mutex<HashMap<Id, mpsc::Sender<Bytes>>>>;
+type Routes = Arc<Mutex<HashMap<Id, Route>>>;
+
+struct Route {
+    send: mpsc::Sender<Bytes>,
+    metrics: Arc<DatagramMetrics>,
+}
+
+pub(crate) struct DatagramMetrics {
+    pub(crate) tag: String,
+    pub(crate) receive_full: AtomicU64,
+    pub(crate) send_full: AtomicU64,
+}
+
+impl DatagramMetrics {
+    fn new(id: &Id) -> Self {
+        // Both endpoints and the relay can correlate a circuit without logging its ticket.
+        let digest = ring::digest::digest(&ring::digest::SHA256, id);
+        let prefix = u64::from_be_bytes(digest.as_ref()[..8].try_into().expect("SHA-256 prefix"));
+        Self {
+            tag: format!("{prefix:016x}"),
+            receive_full: AtomicU64::new(0),
+            send_full: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum SendFailure {
+    Full,
+    Oversize,
+    Unavailable,
+}
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct Ticket {
@@ -144,10 +178,15 @@ impl DatagramAccess {
         let Entry::Vacant(route) = routes.entry(ticket.id) else {
             anyhow::bail!("UDP 转发通道重复");
         };
-        route.insert(send);
+        let metrics = Arc::new(DatagramMetrics::new(&ticket.id));
+        route.insert(Route {
+            send,
+            metrics: Arc::clone(&metrics),
+        });
         Ok(DatagramCircuit {
             access: self.clone(),
             ticket,
+            metrics,
             receive,
         })
     }
@@ -156,6 +195,7 @@ impl DatagramAccess {
 pub(crate) struct DatagramCircuit {
     access: DatagramAccess,
     ticket: Ticket,
+    pub(crate) metrics: Arc<DatagramMetrics>,
     receive: mpsc::Receiver<Bytes>,
 }
 
@@ -164,21 +204,36 @@ impl DatagramCircuit {
         usize::from(self.ticket.budget).min(self.access.budget())
     }
 
-    pub(crate) fn send(&self, payload: &[u8]) -> bool {
+    pub(crate) fn send(&self, payload: &[u8]) -> Result<(), SendFailure> {
         if payload.len() > self.budget() {
-            return false;
+            return Err(SendFailure::Oversize);
         }
         let mut frame = BytesMut::with_capacity(ID_LEN + payload.len());
         frame.put_slice(&self.ticket.id);
         frame.put_slice(payload);
         let frame = frame.freeze();
-        match &self.access.0.transport {
+        let result = match &self.access.0.transport {
             Transport::Quic(connection) => {
-                connection.datagram_send_buffer_space() >= frame.len()
-                    && connection.send_datagram(frame).is_ok()
+                if connection.datagram_send_buffer_space() < frame.len() {
+                    Err(SendFailure::Full)
+                } else {
+                    connection
+                        .send_datagram(frame)
+                        .map_err(|error| match error {
+                            quinn::SendDatagramError::TooLarge => SendFailure::Oversize,
+                            _ => SendFailure::Unavailable,
+                        })
+                }
             }
-            Transport::Framed(send) => send.try_send(frame).is_ok(),
+            Transport::Framed(send) => send.try_send(frame).map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => SendFailure::Full,
+                mpsc::error::TrySendError::Closed(_) => SendFailure::Unavailable,
+            }),
+        };
+        if result == Err(SendFailure::Full) {
+            self.metrics.send_full.fetch_add(1, Relaxed);
         }
+        result
     }
 
     pub(crate) async fn recv(&mut self) -> Option<Bytes> {
@@ -207,8 +262,10 @@ fn dispatch(routes: &Routes, frame: Bytes) {
     else {
         return;
     };
-    if let Some(route) = routes.lock().expect("datagram routes").get(&id) {
-        let _ = route.try_send(frame.slice(ID_LEN..));
+    if let Some(route) = routes.lock().expect("datagram routes").get(&id)
+        && let Err(mpsc::error::TrySendError::Full(_)) = route.send.try_send(frame.slice(ID_LEN..))
+    {
+        route.metrics.receive_full.fetch_add(1, Relaxed);
     }
 }
 
@@ -218,22 +275,67 @@ pub(crate) async fn forward(
     mut b: DatagramCircuit,
     bandwidth: u32,
 ) -> Result<()> {
-    let mut a_quota = Quota::new(bandwidth);
-    let mut b_quota = Quota::new(bandwidth);
+    let mut up = Direction::new(&a, &b, bandwidth, "guest_to_host");
+    let mut down = Direction::new(&b, &a, bandwidth, "host_to_guest");
     loop {
         tokio::select! {
-            packet = a.recv() => {
-                let payload = packet.context("UDP 转发通道结束")?;
-                if a_quota.take(payload.len() + ID_LEN) {
-                    b.send(&payload);
-                }
-            }
-            packet = b.recv() => {
-                let payload = packet.context("UDP 转发通道结束")?;
-                if b_quota.take(payload.len() + ID_LEN) {
-                    a.send(&payload);
-                }
-            }
+            packet = a.recv() => up.forward(packet.context("UDP 转发通道结束")?, &b),
+            packet = b.recv() => down.forward(packet.context("UDP 转发通道结束")?, &a),
+        }
+    }
+}
+
+struct Direction {
+    source: Arc<DatagramMetrics>,
+    target: Arc<DatagramMetrics>,
+    name: &'static str,
+    quota: Quota,
+    limited: u64,
+    oversize: u64,
+    unavailable: u64,
+}
+
+impl Direction {
+    fn new(
+        source: &DatagramCircuit,
+        target: &DatagramCircuit,
+        bandwidth: u32,
+        name: &'static str,
+    ) -> Self {
+        Self {
+            source: Arc::clone(&source.metrics),
+            target: Arc::clone(&target.metrics),
+            name,
+            quota: Quota::new(bandwidth),
+            limited: 0,
+            oversize: 0,
+            unavailable: 0,
+        }
+    }
+
+    fn forward(&mut self, payload: Bytes, target: &DatagramCircuit) {
+        if !self.quota.take(payload.len() + ID_LEN) {
+            self.limited += 1;
+            return;
+        }
+        match target.send(&payload) {
+            Ok(()) | Err(SendFailure::Full) => {}
+            Err(SendFailure::Oversize) => self.oversize += 1,
+            Err(SendFailure::Unavailable) => self.unavailable += 1,
+        }
+    }
+}
+
+// The stream half can end first and cancel forward(). Report once, even then.
+impl Drop for Direction {
+    fn drop(&mut self) {
+        let rx = self.source.receive_full.load(Relaxed);
+        let tx = self.target.send_full.load(Relaxed);
+        if rx | tx | self.limited | self.oversize | self.unavailable != 0 {
+            eprintln!(
+                "udp_drops circuit={} direction={} rx_full={rx} tx_full={tx} limited={} oversize={} unavailable={}",
+                self.source.tag, self.name, self.limited, self.oversize, self.unavailable
+            );
         }
     }
 }
@@ -266,5 +368,51 @@ impl Quota {
         }
         self.bytes -= size as f64;
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn circuit(id: u8) -> (DatagramCircuit, mpsc::Receiver<Bytes>) {
+        let (send, receive) = mpsc::channel(1);
+        let access = DatagramAccess(Arc::new(Access {
+            routes: Routes::default(),
+            transport: Transport::Framed(send),
+            _tasks: JoinSet::new(),
+        }));
+        let circuit = access
+            .circuit(Ticket {
+                id: [id; ID_LEN],
+                budget: 32,
+            })
+            .unwrap();
+        (circuit, receive)
+    }
+
+    #[test]
+    fn distinguishes_queue_pressure_from_size_limit_and_closed_transport() {
+        let (a, _rx) = circuit(1);
+        let (b, rx) = circuit(1);
+        let mut up = Direction::new(&a, &b, 1, "guest_to_host");
+        assert_eq!(a.metrics.tag, b.metrics.tag);
+        assert_ne!(a.metrics.tag, DatagramMetrics::new(&[2; ID_LEN]).tag);
+        let routes = &a.access.0.routes;
+        for _ in 0..QUEUE + 2 {
+            dispatch(routes, Bytes::from_static(&[1; ID_LEN + 1]));
+        }
+        assert_eq!(a.metrics.receive_full.load(Relaxed), 2);
+        up.forward(Bytes::from_static(&[0; 33]), &b);
+        up.forward(Bytes::from_static(&[0; 32]), &b);
+        up.forward(Bytes::from_static(&[0; 32]), &b);
+        drop(rx);
+        up.forward(Bytes::from_static(&[0; 32]), &b);
+        up.quota.bytes = 0.;
+        up.forward(Bytes::from_static(&[0; 32]), &b);
+        assert_eq!((up.limited, up.oversize, up.unavailable), (1, 1, 1));
+        assert_eq!(b.metrics.send_full.load(Relaxed), 1);
+        assert_eq!(b.metrics.receive_full.load(Relaxed), 0);
+        assert_eq!(a.metrics.send_full.load(Relaxed), 0);
     }
 }

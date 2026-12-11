@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
@@ -21,7 +21,7 @@ use crate::{
     codec::{Payload, UDP_RAW_HEADER},
     mapping::{HostMapping, LocalMapping, MAX_MAPPINGS, MappingOffer, RoomMappings},
     relay::{RelayLink, RelayPath, RelayRead, RelayWrite},
-    relay_datagram::DatagramCircuit,
+    relay_datagram::{DatagramCircuit, DatagramMetrics, SendFailure},
     secure::SecureChannel,
     udp_crypto::{DatagramCrypto, OVERHEAD},
     udp_mapping::{self, Packet, Side},
@@ -86,6 +86,7 @@ pub(crate) struct Stats {
     remote_relay_path: AtomicU32,
     remote_received: AtomicU64,
     connections: AtomicU32,
+    datagram_metrics: OnceLock<Arc<DatagramMetrics>>,
     udp_budget: AtomicU32,
     pub(crate) udp_associations: AtomicU32,
     pub(crate) udp_oversize: AtomicU64,
@@ -108,6 +109,9 @@ pub struct Counters {
     pub udp_associations: u32,
     pub udp_oversize: u64,
     pub udp_dropped: u64,
+    pub udp_send_full: u64,
+    pub udp_receive_full: u64,
+    pub circuit_tag: Option<String>,
     pub udp_rejected: u64,
     pub mappings: Vec<MappingCounters>,
 }
@@ -164,6 +168,9 @@ impl Stats {
     }
 
     pub(crate) fn snapshot(&self) -> Counters {
+        let metrics = self.datagram_metrics.get();
+        let udp_send_full = metrics.map_or(0, |m| m.send_full.load(Relaxed));
+        let udp_receive_full = metrics.map_or(0, |m| m.receive_full.load(Relaxed));
         Counters {
             sent: self.sent.load(Relaxed),
             received: self.received.load(Relaxed),
@@ -179,7 +186,10 @@ impl Stats {
             udp_budget: self.udp_budget.load(Relaxed).checked_sub(1),
             udp_associations: self.udp_associations.load(Relaxed),
             udp_oversize: self.udp_oversize.load(Relaxed),
-            udp_dropped: self.udp_dropped.load(Relaxed),
+            udp_dropped: self.udp_dropped.load(Relaxed) + udp_send_full + udp_receive_full,
+            udp_send_full,
+            udp_receive_full,
+            circuit_tag: metrics.map(|m| m.tag.clone()),
             udp_rejected: self.udp_rejected.load(Relaxed),
             mappings: self.mappings[..self.mapping_count.load(Relaxed) as usize]
                 .iter()
@@ -229,6 +239,9 @@ pub(crate) async fn run(
         RoomMappings::Guest(mappings) => mappings.len(),
     };
     stats.mapping_count.store(mapping_count as u32, Relaxed);
+    stats
+        .datagram_metrics
+        .get_or_init(|| Arc::clone(&datagrams.metrics));
     tokio::select! {
         result = run_tcp(channel, &mappings, link, Arc::clone(&stats)) => result,
         result = run_udp(&mappings, datagrams, crypto, stats) => result,
@@ -476,10 +489,11 @@ async fn run_udp(
                     continue;
                 }
                 let frame = crypto.seal(mapping, packet.flow, &body)?;
-                if datagrams.send(&frame) {
-                    stats.transferred(index, raw_len, body.len(), payload.is_compressed());
-                } else {
-                    stats.udp_dropped.fetch_add(1, Relaxed);
+                match datagrams.send(&frame) {
+                    Ok(()) => stats.transferred(index, raw_len, body.len(), payload.is_compressed()),
+                    Err(SendFailure::Full) => {} // Already counted at the access queue.
+                    Err(SendFailure::Oversize) => { stats.udp_oversize.fetch_add(1, Relaxed); }
+                    Err(SendFailure::Unavailable) => { stats.udp_dropped.fetch_add(1, Relaxed); }
                 }
             }
             frame = datagrams.recv() => {

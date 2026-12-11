@@ -170,6 +170,12 @@ async fn udp_mapping_preserves_packets_and_sources_across_relay_paths() -> Resul
         echo(&sources[0], b"after idle").await?;
         assert_eq!(udp_a_events.recv().await.unwrap().1, b"after idle");
 
+        let tag = guest
+            .snapshot()
+            .counters
+            .circuit_tag
+            .context("missing circuit tag")?;
+        assert_eq!(host.snapshot()[0].counters.circuit_tag.as_ref(), Some(&tag));
         let guest_id = guest.snapshot().id;
         guest.set_policy(RelayPolicy::TcpOnly);
         wait_for_path(&guest, RelayPath::Tcp).await?;
@@ -177,6 +183,16 @@ async fn udp_mapping_preserves_packets_and_sources_across_relay_paths() -> Resul
         assert_eq!(guest.snapshot().id, guest_id);
         assert_eq!(guest.mappings()[1].address, ports[1]);
         echo(&sources[0], b"mixed access").await?;
+        let switched = guest
+            .snapshot()
+            .counters
+            .circuit_tag
+            .context("missing switched tag")?;
+        assert_ne!(tag, switched);
+        assert_eq!(
+            host.snapshot()[0].counters.circuit_tag.as_ref(),
+            Some(&switched)
+        );
         assert_eq!(udp_a_events.recv().await.unwrap().1, b"mixed access");
 
         host.set_policy(RelayPolicy::TcpOnly);
