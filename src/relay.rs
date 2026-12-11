@@ -719,8 +719,9 @@ impl Drop for ActiveRoute {
 
 async fn forward(mut recv: RelayRead, mut send: RelayWrite, budget: &Budget) -> Result<()> {
     let mut buffer = [0; 8192];
+    let chunk = budget.chunk();
     loop {
-        let size = recv.read(&mut buffer[..budget.chunk()]).await?;
+        let size = recv.read(&mut buffer[..chunk]).await?;
         if size == 0 {
             break;
         }

@@ -286,3 +286,98 @@ async fn bonded_tls_counts_physical_slots_and_releases_them_as_a_group() -> Resu
     })
     .await?
 }
+
+#[tokio::test]
+async fn live_traffic_policy_does_not_reconnect_or_reorder_an_open_socket() -> Result<()> {
+    use linker::{
+        room::{RoomGuest, RoomHost},
+        traffic::{Adaptive, TrafficPolicy},
+    };
+    use std::sync::Arc;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (endpoint, trust) = relay_fixture("127.0.0.1")?;
+        let relay = tokio::spawn(serve(endpoint.clone(), RelayLimits::default()));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let target = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let (mut read, mut write) = socket.into_split();
+            tokio::io::copy(&mut read, &mut write).await
+        });
+        let host = RoomHost::open(
+            Arc::new(Identity::generate()?),
+            endpoint.local_addr()?.to_string(),
+            &trust,
+            target,
+            None,
+        )
+        .await?;
+        let guest = RoomGuest::join(
+            Arc::new(Identity::generate()?),
+            &host.invitation()?.unwrap(),
+            &trust,
+            0,
+        )
+        .await?;
+        // The tunnel task publishes the circuit tag after join returns.
+        let tag = loop {
+            if let Some(tag) = guest.snapshot().counters.circuit_tag {
+                break tag;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        };
+        let epoch = guest.link_snapshot().wire_epoch;
+        let mut socket = TcpStream::connect(guest.address()).await?;
+        let auto = TrafficPolicy {
+            adaptive: Some(Adaptive::default()),
+            interactive_bytes: 128,
+            ..Default::default()
+        };
+        let fixed = TrafficPolicy {
+            uplink_kib: Some(96),
+            udp_priority: 0,
+            ..Default::default()
+        };
+        for policy in [
+            TrafficPolicy::default(),
+            fixed,
+            auto,
+            TrafficPolicy::default(),
+        ] {
+            guest.set_traffic(policy)?;
+            host.set_traffic(policy)?;
+            assert!(
+                guest
+                    .set_traffic(TrafficPolicy {
+                        udp_priority: 91,
+                        ..policy
+                    })
+                    .is_err()
+            );
+            assert_eq!(guest.traffic(), policy);
+            let payload: Vec<u8> = (0..32768).map(|n| (n % 251) as u8).collect();
+            let mut echo = vec![0; payload.len()];
+            socket.write_all(&payload).await?;
+            socket.read_exact(&mut echo).await?;
+            assert_eq!(echo, payload);
+            let counters = guest.snapshot().counters;
+            assert_eq!(counters.circuit_tag.as_ref(), Some(&tag));
+            assert_eq!(guest.link_snapshot().wire_epoch, epoch);
+            assert_eq!(counters.feedback.is_some(), policy.adaptive.is_some());
+            if policy.adaptive.is_none() {
+                assert_eq!(counters.uplink_kib, policy.uplink_kib.unwrap_or(0));
+            }
+        }
+        socket.shutdown().await?;
+        assert_eq!(server.await??, 4 * 32768);
+        endpoint.close(0u8.into(), b"done");
+        relay.await?;
+        Ok(())
+    })
+    .await?
+}

@@ -23,6 +23,7 @@ use linker::{
     identity::Identity,
     mapping::{HostMapping, LocalMappingView},
     room::{LinkSnapshot, MemberSnapshot, RelayOptions, RelayPolicy, RoomGuest, RoomHost},
+    traffic::TrafficPolicy,
 };
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -70,6 +71,7 @@ struct RoomView {
     address: Option<SocketAddr>,
     mappings: MappingsView,
     link: LinkSnapshot,
+    traffic: TrafficPolicy,
     members: Vec<MemberSnapshot>,
 }
 
@@ -150,6 +152,7 @@ pub fn router(
         .route("/api/join", post(join))
         .route("/api/leave", post(leave))
         .route("/api/policy", post(policy))
+        .route("/api/traffic", post(traffic))
         .route("/api/invite", get(invite))
         .route("/api/invite/rotate", post(rotate_invite))
         .route("/api/invite/disable", post(disable_invite))
@@ -261,6 +264,7 @@ impl Session {
                 address: None,
                 mappings: MappingsView::Host(host.mappings().to_vec()),
                 link: host.link_snapshot(),
+                traffic: host.traffic(),
                 members: host.snapshot(),
             },
             Room::Guest(guest) => {
@@ -271,6 +275,7 @@ impl Session {
                     address: Some(guest.address()),
                     mappings: MappingsView::Guest(guest.mappings().to_vec()),
                     link: guest.link_snapshot(),
+                    traffic: guest.traffic(),
                     members: vec![member],
                 }
             }
@@ -300,7 +305,8 @@ impl Session {
 #[derive(Deserialize)]
 struct HostRequest {
     tcp_links: Option<u8>,
-    uplink_kib: Option<u32>,
+    #[serde(flatten)]
+    traffic: TrafficPolicy,
     relay: String,
     target: Option<SocketAddr>,
     mappings: Option<Vec<HostMapping>>,
@@ -312,7 +318,8 @@ struct HostRequest {
 #[derive(Deserialize)]
 struct JoinRequest {
     tcp_links: Option<u8>,
-    uplink_kib: Option<u32>,
+    #[serde(flatten)]
+    traffic: TrafficPolicy,
     invite: String,
     local_port: Option<u16>,
     local_ports: Option<Vec<u16>>,
@@ -347,7 +354,7 @@ async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> Web
         RelayOptions {
             policy: body.policy,
             tcp_links: body.tcp_links.or(app.options.tcp_links),
-            uplink_kib: body.uplink_kib.or(app.options.uplink_kib),
+            traffic: body.traffic,
             ..app.options.clone()
         },
     )
@@ -371,7 +378,7 @@ async fn join(State(app): State<Arc<App>>, Json(body): Json<JoinRequest>) -> Web
         RelayOptions {
             policy: body.policy,
             tcp_links: body.tcp_links.or(app.options.tcp_links),
-            uplink_kib: body.uplink_kib.or(app.options.uplink_kib),
+            traffic: body.traffic,
             ..app.options.clone()
         },
     )
@@ -399,6 +406,25 @@ async fn policy(State(app): State<Arc<App>>, Json(body): Json<PolicyRequest>) ->
         None => return Err(WebError::conflict("当前没有联机房间")),
     }
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+struct TrafficRequest {
+    generation: u64,
+    traffic: TrafficPolicy,
+}
+
+async fn traffic(State(app): State<Arc<App>>, Json(body): Json<TrafficRequest>) -> WebResult {
+    let session = app.session.lock().await;
+    if body.generation != session.generation {
+        return Err(WebError::conflict("房间已更换，请重新检查流量策略"));
+    }
+    match &session.room {
+        Some(Room::Host(room)) => room.set_traffic(body.traffic)?,
+        Some(Room::Guest(room)) => room.set_traffic(body.traffic)?,
+        None => return Err(WebError::conflict("当前没有联机房间")),
+    }
+    Ok(Json(session.sample()).into_response())
 }
 
 async fn invite(State(app): State<Arc<App>>) -> WebResult {

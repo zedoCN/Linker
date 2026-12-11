@@ -30,6 +30,7 @@ use crate::{
     relay_datagram::DatagramCircuit,
     relay_tls::ClientCredentials,
     secure::{RoomId, SecureChannel},
+    traffic::TrafficPolicy,
     tunnel::{self, Counters, Message, Stats, Task},
     udp_crypto::DatagramCrypto,
 };
@@ -53,7 +54,7 @@ pub struct RelayOptions {
     pub credentials: Option<Arc<ClientCredentials>>,
     pub policy: RelayPolicy,
     pub tcp_links: Option<u8>,
-    pub uplink_kib: Option<u32>,
+    pub traffic: TrafficPolicy,
 }
 
 #[derive(Clone, Serialize)]
@@ -149,12 +150,7 @@ async fn initial_link(
     address: &str,
     options: &RelayOptions,
 ) -> Result<(Arc<RelayLink>, Option<&'static str>)> {
-    ensure!(
-        options
-            .uplink_kib
-            .is_none_or(|rate| (32..=4_194_303).contains(&rate)),
-        "每成员上行限速须为 32 到 4194303 KiB/s"
-    );
+    options.traffic.validate()?;
     if options.policy != RelayPolicy::TcpOnly
         && let Ok(Ok(link)) = timeout(
             Duration::from_millis(1400),
@@ -434,9 +430,20 @@ struct Member {
     stop: oneshot::Sender<()>,
 }
 
+fn update_traffic(sender: &watch::Sender<TrafficPolicy>, traffic: TrafficPolicy) -> Result<()> {
+    traffic.validate()?;
+    sender.send_if_modified(|prev| {
+        let changed = *prev != traffic;
+        *prev = traffic;
+        changed
+    });
+    Ok(())
+}
+
 pub struct RoomHost {
     link: LinkState,
     policy: watch::Sender<RelayPolicy>,
+    traffic: watch::Sender<TrafficPolicy>,
     address: String,
     route: RouteId,
     room: RoomId,
@@ -449,6 +456,7 @@ pub struct RoomHost {
 pub struct RoomGuest {
     link: LinkState,
     policy: watch::Sender<RelayPolicy>,
+    traffic: watch::Sender<TrafficPolicy>,
     mappings: Vec<LocalMappingView>,
     id: u32,
     stats: Arc<Mutex<Arc<Stats>>>,
@@ -530,8 +538,10 @@ impl RoomHost {
         let members = Arc::new(Mutex::new(table));
         let link = start_link(&relay, reason, options.policy);
         let (policy, receiver) = watch::channel(options.policy);
+        let (traffic, updates) = watch::channel(options.traffic);
         let runner = tokio::spawn(host_session(
             HostSession {
+                traffic: updates,
                 identity: Arc::clone(&identity),
                 members: Arc::clone(&members),
                 room,
@@ -547,6 +557,7 @@ impl RoomHost {
         Ok(Self {
             link,
             policy,
+            traffic,
             address,
             route,
             room,
@@ -637,6 +648,14 @@ impl RoomHost {
         link_snapshot(&self.link, *self.policy.borrow())
     }
 
+    pub fn traffic(&self) -> TrafficPolicy {
+        *self.traffic.borrow()
+    }
+
+    pub fn set_traffic(&self, traffic: TrafficPolicy) -> Result<()> {
+        update_traffic(&self.traffic, traffic)
+    }
+
     pub fn set_policy(&self, policy: RelayPolicy) {
         self.policy.send_replace(policy);
     }
@@ -647,6 +666,7 @@ impl RoomHost {
 }
 
 struct HostSession {
+    traffic: watch::Receiver<TrafficPolicy>,
     identity: Arc<Identity>,
     members: Arc<Mutex<Members>>,
     room: RoomId,
@@ -713,7 +733,7 @@ async fn accept_guests(session: &HostSession, relay: &Arc<RelayLink>, registrati
                 let members = Arc::clone(&session.members);
                 let relay = Arc::clone(relay);
                 let room = session.room;
-                let uplink = session.options.uplink_kib;
+                let uplink = session.traffic.clone();
                 let mappings = Arc::clone(&session.mappings);
                 guests.spawn(async move {
                     let authorized = timeout(HANDSHAKE_TIMEOUT, async {
@@ -893,8 +913,10 @@ impl RoomGuest {
         let stats = Arc::new(Mutex::new(Arc::new(Stats::default())));
         let link = start_link(&relay, reason, options.policy);
         let (policy, receiver) = watch::channel(options.policy);
+        let (traffic, updates) = watch::channel(options.traffic);
         let task = tokio::spawn(guest_session(
             GuestSession {
+                traffic: updates,
                 identity,
                 invite,
                 mappings: mappings.into(),
@@ -911,6 +933,7 @@ impl RoomGuest {
         Ok(Self {
             link,
             policy,
+            traffic,
             mappings: views,
             id,
             stats,
@@ -946,6 +969,14 @@ impl RoomGuest {
 
     pub fn link_snapshot(&self) -> LinkSnapshot {
         link_snapshot(&self.link, *self.policy.borrow())
+    }
+
+    pub fn traffic(&self) -> TrafficPolicy {
+        *self.traffic.borrow()
+    }
+
+    pub fn set_traffic(&self, traffic: TrafficPolicy) -> Result<()> {
+        update_traffic(&self.traffic, traffic)
     }
 
     pub fn set_policy(&self, policy: RelayPolicy) {
@@ -1047,6 +1078,7 @@ async fn enter_room(
 }
 
 struct GuestSession {
+    traffic: watch::Receiver<TrafficPolicy>,
     identity: Arc<Identity>,
     invite: Invitation,
     mappings: Arc<[LocalMapping]>,
@@ -1079,7 +1111,7 @@ async fn guest_session(
         let stats = Arc::clone(&session.stats.lock().expect("guest counters"));
         let (target, reason) = tokio::select! {
             result = watch_link(&relay, &mut policy, &session.link, &session.invite.relay, &session.options, &mut monitor) => result,
-            _ = tunnel::run(joined.channel, RoomMappings::Guest(Arc::clone(&session.mappings)), Arc::clone(&relay), stats, joined.datagrams, joined.crypto, session.options.uplink_kib) => {
+            _ = tunnel::run(joined.channel, RoomMappings::Guest(Arc::clone(&session.mappings)), Arc::clone(&relay), stats, joined.datagrams, joined.crypto, session.traffic.clone()) => {
                 let accepts_current = relay.path() == RelayPath::Tcp || *policy.borrow() != RelayPolicy::TcpOnly;
                 if accepts_current && relay.probe().await.is_ok() {
                     (Switch::Rejoin, "房间连接中断，尝试重新接入")

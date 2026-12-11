@@ -12,11 +12,13 @@ pub(crate) struct Policy {
 }
 
 pub(crate) struct Budget {
-    policy: Policy,
+    max_age: Duration,
     state: Mutex<Credit>,
 }
 
 struct Credit {
+    policy: Policy,
+    used: u64,
     available: f64,
     realtime: f64,
     updated: Instant,
@@ -27,8 +29,10 @@ impl Budget {
     pub(crate) fn new(policy: Policy) -> Self {
         let burst = Self::burst(policy);
         Self {
-            policy,
+            max_age: policy.max_age,
             state: Mutex::new(Credit {
+                policy,
+                used: 0,
                 available: burst,
                 realtime: if policy.priority == 0 { 0. } else { burst },
                 updated: Instant::now(),
@@ -42,38 +46,71 @@ impl Budget {
     }
 
     pub(crate) fn chunk(&self) -> usize {
-        (self.policy.rate as usize / 200).clamp(1, 8192)
+        (self.state.lock().expect("relay credit").policy.rate as usize / 200).clamp(1, 8192)
     }
 
     pub(crate) fn max_age(&self) -> Duration {
-        self.policy.max_age
+        self.max_age
     }
 
     fn refill(&self, credit: &mut Credit, now: Instant) {
-        let bytes = now.duration_since(credit.updated).as_secs_f64() * f64::from(self.policy.rate);
-        let cap = Self::burst(self.policy);
+        let bytes =
+            now.duration_since(credit.updated).as_secs_f64() * f64::from(credit.policy.rate);
+        let cap = Self::burst(credit.policy);
         credit.available = (credit.available + bytes).min(cap);
         credit.realtime =
-            (credit.realtime + bytes * f64::from(self.policy.priority) / 100.).min(cap);
+            (credit.realtime + bytes * f64::from(credit.policy.priority) / 100.).min(cap);
         credit.updated = now;
+    }
+
+    // A client updates this between select! iterations, cancelling any previous
+    // wait. A zero rate disables client pacing. Relay rates are always positive.
+    pub(crate) fn configure(&self, rate: u32, priority: u8) {
+        let mut credit = self.state.lock().expect("relay credit");
+        self.refill(&mut credit, Instant::now());
+        let was_off = credit.policy.rate == 0;
+        credit.policy.rate = rate;
+        credit.policy.priority = priority;
+        let cap = Self::burst(credit.policy);
+        credit.available = if was_off {
+            cap
+        } else {
+            credit.available.min(cap)
+        };
+        credit.realtime = if priority == 0 {
+            0.
+        } else {
+            credit.realtime.min(cap)
+        };
+        credit.waiting = 0;
+    }
+
+    pub(crate) fn used(&self) -> u64 {
+        self.state.lock().expect("relay credit").used
     }
 
     // Exactly one reliable writer per direction. Recheck on wake: a datagram may
     // have used part of the credit while the reliable stream was sleeping.
     pub(crate) async fn reliable(&self, bytes: usize) {
-        debug_assert!(bytes as f64 <= Self::burst(self.policy));
         loop {
             let wait = {
                 let mut credit = self.state.lock().expect("relay credit");
                 self.refill(&mut credit, Instant::now());
-                let missing = bytes as f64 - credit.available;
+                if credit.policy.rate == 0 {
+                    return;
+                }
+                // A block queued before switching from unlimited can exceed
+                // the new burst. Charge the entire block and repay the debt.
+                let need = (bytes as f64).min(Self::burst(credit.policy));
+                let missing = need - credit.available;
                 if missing <= 0. {
                     credit.available -= bytes as f64;
+                    credit.used = credit.used.wrapping_add(bytes as u64);
                     credit.waiting = 0;
                     return;
                 }
                 credit.waiting = bytes;
-                Duration::from_secs_f64(missing / f64::from(self.policy.rate))
+                Duration::from_secs_f64(missing / f64::from(credit.policy.rate))
             };
             sleep(wait).await;
         }
@@ -82,7 +119,7 @@ impl Budget {
     pub(crate) fn datagram(&self, bytes: usize) -> bool {
         let mut credit = self.state.lock().expect("relay credit");
         self.refill(&mut credit, Instant::now());
-        credit.spend_datagram(bytes)
+        credit.policy.rate == 0 || credit.spend_datagram(bytes)
     }
 }
 
@@ -97,6 +134,7 @@ impl Credit {
             return false;
         }
         self.available -= size;
+        self.used = self.used.wrapping_add(bytes as u64);
         self.realtime = (self.realtime - size).max(0.);
         true
     }

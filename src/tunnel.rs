@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    sync::mpsc,
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch},
     task::{AbortHandle, JoinHandle, JoinSet},
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
@@ -23,6 +23,7 @@ use crate::{
     relay::{Budget, Policy, RelayLink, RelayPath, RelayRead, RelayWrite},
     relay_datagram::{DatagramCircuit, DatagramMetrics, ID_LEN, SendFailure},
     secure::SecureChannel,
+    traffic::{Controller, Feedback, TrafficPolicy},
     udp_crypto::{DatagramCrypto, OVERHEAD},
     udp_mapping::{self, Packet, Side},
 };
@@ -131,6 +132,8 @@ pub(crate) struct Stats {
     udp_rejected: AtomicU64,
     udp_limited: AtomicU64,
     uplink_kib: AtomicU32,
+    feedback: Mutex<Option<Feedback>>,
+    promoted: AtomicU64,
     mapping_count: AtomicU32,
     mappings: [MappingStats; MAX_MAPPINGS],
 }
@@ -155,6 +158,8 @@ pub struct Counters {
     pub udp_rejected: u64,
     pub udp_limited: u64,
     pub uplink_kib: u32,
+    pub feedback: Option<Feedback>,
+    pub promoted: u64,
     pub mappings: Vec<MappingCounters>,
 }
 
@@ -236,6 +241,8 @@ impl Stats {
             udp_rejected: self.udp_rejected.load(Relaxed),
             udp_limited: self.udp_limited.load(Relaxed),
             uplink_kib: self.uplink_kib.load(Relaxed),
+            feedback: *self.feedback.lock().expect("traffic feedback"),
+            promoted: self.promoted.load(Relaxed),
             mappings: self.mappings[..self.mapping_count.load(Relaxed) as usize]
                 .iter()
                 .map(MappingStats::snapshot)
@@ -264,7 +271,6 @@ impl Drop for Task {
 struct PipeConfig {
     mapping: usize,
     offer: MappingOffer,
-    send_limit: usize,
 }
 
 struct Pipe {
@@ -279,16 +285,15 @@ pub(crate) async fn run(
     stats: Arc<Stats>,
     datagrams: DatagramCircuit,
     crypto: DatagramCrypto,
-    uplink_kib: Option<u32>,
+    mut settings: watch::Receiver<TrafficPolicy>,
 ) -> Result<()> {
-    stats.uplink_kib.store(uplink_kib.unwrap_or(0), Relaxed);
-    let budget = uplink_kib.map(|rate| {
-        Budget::new(Policy {
-            rate: rate * 1024,
-            priority: 60,
-            max_age: Duration::ZERO,
-        })
+    let policy = *settings.borrow_and_update();
+    let budget = Budget::new(Policy {
+        rate: policy.initial() * 1024,
+        priority: policy.udp_priority,
+        max_age: Duration::ZERO,
     });
+    let pacing = Pacing::new(policy, &budget, &stats);
     let mapping_count = match &mappings {
         RoomMappings::Host(mappings) => mappings.len(),
         RoomMappings::Guest(mappings) => mappings.len(),
@@ -298,26 +303,213 @@ pub(crate) async fn run(
         .datagram_metrics
         .get_or_init(|| Arc::clone(&datagrams.metrics));
     tokio::select! {
-        result = run_tcp(channel, &mappings, link, Arc::clone(&stats), budget.as_ref()) => result,
-        result = run_udp(&mappings, datagrams, crypto, stats, budget.as_ref()) => result,
+        result = run_tcp(channel, &mappings, link, Arc::clone(&stats), pacing, settings) => result,
+        result = run_udp(&mappings, datagrams, crypto, Arc::clone(&stats), &budget) => result,
     }
 }
 
-// Keep a dequeued message across select! cancellations. Inbound data and
-// control messages remain serviceable while an outbound block waits for credit.
-async fn paced_message(
-    output: &mut mpsc::Receiver<Message>,
-    pending: &mut Option<Message>,
-    budget: Option<&Budget>,
-) -> Option<Message> {
-    if pending.is_none() {
-        *pending = output.recv().await;
+struct Pacing<'a> {
+    controller: Controller,
+    policy: TrafficPolicy,
+    budget: &'a Budget,
+    stats: &'a Stats,
+    last: Instant,
+    used: u64,
+}
+
+impl<'a> Pacing<'a> {
+    fn new(policy: TrafficPolicy, budget: &'a Budget, stats: &'a Stats) -> Self {
+        let pacing = Self {
+            controller: Controller::new(policy),
+            policy,
+            budget,
+            stats,
+            last: Instant::now(),
+            used: 0,
+        };
+        pacing.publish();
+        pacing
     }
-    if let (Some(budget), Some(Message::Data(_, payload))) = (budget, pending.as_ref()) {
-        // Upper bound for the Noise tag, length, variant and stream id.
-        budget.reliable(payload.encoded_len() + 24).await;
+
+    fn publish(&self) {
+        self.stats.uplink_kib.store(self.controller.rate, Relaxed);
+        *self.stats.feedback.lock().expect("traffic feedback") =
+            self.policy.adaptive.map(|_| self.controller.feedback);
     }
-    pending.take()
+
+    fn update(&mut self, next: TrafficPolicy) {
+        self.controller.configure(next);
+        self.policy = next;
+        self.budget
+            .configure(self.controller.rate * 1024, next.udp_priority);
+        self.used = self.budget.used();
+        self.last = Instant::now();
+        self.publish();
+    }
+
+    fn observe(&mut self, rtt: Option<Duration>) {
+        if self.policy.adaptive.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        let used = self.budget.used();
+        let before = self.controller.rate;
+        self.controller.sample(
+            rtt,
+            used.wrapping_sub(self.used),
+            now.duration_since(self.last),
+        );
+        self.last = now;
+        self.used = used;
+        if self.controller.rate != before {
+            self.budget
+                .configure(self.controller.rate * 1024, self.policy.udp_priority);
+        }
+        self.publish();
+    }
+}
+
+// Admission is bounded across both the channel and the scheduler. Reserving
+// two slots prevents bulk writers from blocking a small read before selection.
+const BULK_SLOTS: usize = TCP_OUTBOUND_QUEUE + 1;
+const FAST_SLOTS: usize = 2;
+type Queued = (Message, OwnedSemaphorePermit);
+
+#[derive(Clone)]
+struct Output {
+    channel: mpsc::Sender<Queued>,
+    normal: Arc<Semaphore>,
+    fast: Arc<Semaphore>,
+    settings: watch::Receiver<TrafficPolicy>,
+}
+
+fn small(message: &Message, threshold: u16) -> bool {
+    if threshold == 0 {
+        return false;
+    }
+    match message {
+        Message::Data(_, Payload::Raw(data)) => data.len() <= usize::from(threshold),
+        Message::Data(_, Payload::Lz4 { raw_len, .. }) => *raw_len <= threshold,
+        _ => false,
+    }
+}
+
+impl Output {
+    fn new(settings: watch::Receiver<TrafficPolicy>) -> (Self, mpsc::Receiver<Queued>) {
+        let (channel, receiver) = mpsc::channel(BULK_SLOTS + FAST_SLOTS);
+        (
+            Self {
+                channel,
+                settings,
+                normal: Arc::new(Semaphore::new(BULK_SLOTS)),
+                fast: Arc::new(Semaphore::new(FAST_SLOTS)),
+            },
+            receiver,
+        )
+    }
+    async fn send(&self, message: Message) -> Result<()> {
+        let fast = small(&message, self.settings.borrow().interactive_bytes);
+        let permit = match fast
+            .then(|| self.fast.clone().try_acquire_owned().ok())
+            .flatten()
+        {
+            Some(slot) => slot,
+            None => self.normal.clone().acquire_owned().await?,
+        };
+        self.channel
+            .send((message, permit))
+            .await
+            .map_err(|_| anyhow::anyhow!("游戏通道已关闭"))
+    }
+}
+
+// Only the head of each stream is eligible. Never move End ahead of data,
+// and force the oldest item through after at most three priority jumps.
+#[derive(Default)]
+struct Outbox {
+    queue: VecDeque<Queued>,
+    jumps: u8,
+}
+
+fn stream_id(message: &Message) -> u32 {
+    match message {
+        Message::Data(id, _) | Message::End(id) => *id,
+        _ => unreachable!("only game data and EOF enter the outbound queue"),
+    }
+}
+
+impl Outbox {
+    fn choose(&self, threshold: u16) -> usize {
+        if threshold == 0 || self.jumps >= 3 {
+            return 0;
+        }
+        for (index, (message, _)) in self.queue.iter().enumerate() {
+            if small(message, threshold)
+                && !self
+                    .queue
+                    .iter()
+                    .take(index)
+                    .any(|(previous, _)| stream_id(previous) == stream_id(message))
+            {
+                return index;
+            }
+        }
+        0
+    }
+
+    // Items remain in self across select! cancellations, even when an
+    // inbound control message or a policy change interrupts a credit wait.
+    async fn next(
+        &mut self,
+        output: &mut mpsc::Receiver<Queued>,
+        pacing: &Pacing<'_>,
+    ) -> Option<Message> {
+        if self.queue.is_empty() {
+            self.queue.push_back(output.recv().await?);
+        }
+        let threshold = pacing.policy.interactive_bytes;
+        let capacity = if threshold == 0 {
+            1
+        } else {
+            BULK_SLOTS + FAST_SLOTS
+        };
+        loop {
+            while self.queue.len() < capacity {
+                let Ok(message) = output.try_recv() else {
+                    break;
+                };
+                self.queue.push_back(message);
+            }
+            let index = self.choose(threshold);
+            if let Message::Data(_, payload) = &self.queue[index].0 {
+                tokio::select! {
+                    biased;
+                    _ = pacing.budget.reliable(payload.encoded_len() + 24) => {}
+                    Some(message) = output.recv(), if self.queue.len() < capacity => {
+                        self.queue.push_back(message);
+                        continue;
+                    }
+                }
+            }
+            if index != 0 {
+                self.jumps += 1;
+                pacing.stats.promoted.fetch_add(1, Relaxed);
+            } else {
+                self.jumps = 0;
+            }
+            return self.queue.remove(index).map(|(message, _)| message);
+        }
+    }
+}
+
+fn probe_tick(policy: TrafficPolicy) -> tokio::time::Interval {
+    let mut tick = interval(if policy.adaptive.is_some() {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(1)
+    });
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tick
 }
 
 async fn run_tcp(
@@ -325,7 +517,8 @@ async fn run_tcp(
     mappings: &RoomMappings,
     link: Arc<RelayLink>,
     stats: Arc<Stats>,
-    budget: Option<&Budget>,
+    mut pacing: Pacing<'_>,
+    mut settings: watch::Receiver<TrafficPolicy>,
 ) -> Result<()> {
     let Channel {
         mut reader,
@@ -343,9 +536,8 @@ async fn run_tcp(
             }
         }
     }));
-    let (outbound, mut output) = mpsc::channel(TCP_OUTBOUND_QUEUE);
+    let (outbound, mut output) = Output::new(settings.clone());
     let (accepted, mut local) = mpsc::channel(16);
-    let send_limit = budget.map_or(usize::MAX, Budget::chunk);
     let mut listeners = JoinSet::new();
     if let RoomMappings::Guest(mappings) = mappings {
         for (mapping, listener) in mappings.iter().enumerate() {
@@ -354,7 +546,6 @@ async fn run_tcp(
                 let config = PipeConfig {
                     mapping,
                     offer: *offer,
-                    send_limit,
                 };
                 let accepted = accepted.clone();
                 listeners.spawn(async move {
@@ -368,13 +559,12 @@ async fn run_tcp(
         }
     }
     drop(accepted);
-    let mut pending = None;
+    let mut pending = Outbox::default();
     let mut pipes = HashMap::<u32, Pipe>::new();
     let mut tasks = JoinSet::new();
     let mut next_stream = 1u32;
     let mut last_remote_open = 0;
-    let mut tick = interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut tick = probe_tick(pacing.policy);
     let mut ping = None::<(u64, Instant)>;
     let mut next_ping = 1u64;
 
@@ -396,11 +586,13 @@ async fn run_tcp(
                             RelayPath::Tcp => 2,
                         }, Relaxed);
                         stats.remote_received.store(received.saturating_add(1), Relaxed);
+                        pacing.controller.peer_report(received, Instant::now());
                         write(&mut writer, &Message::Pong(id)).await?;
                     }
                     Some(Message::Pong(id)) => {
                         if let Some((expected, started)) = ping && expected == id {
                             let rtt = started.elapsed();
+                            pacing.observe(Some(rtt));
                             stats.probes.lock().expect("probe history").record(Some(rtt));
                             stats.rtt_us.store(micros(rtt), Relaxed);
                             ping = None;
@@ -411,7 +603,7 @@ async fn run_tcp(
                         let Some(host_map @ HostMapping::Tcp { target, .. }) = mappings.get(usize::from(mapping))
                         else { bail!("TCP 映射无效"); };
                         let target = *target;
-                        let config = PipeConfig { mapping: usize::from(mapping), offer: host_map.offer(), send_limit };
+                        let config = PipeConfig { mapping: usize::from(mapping), offer: host_map.offer() };
                         ensure!(id > last_remote_open, "游戏流标识无效");
                         last_remote_open = id;
                         if pipes.len() == MAX_STREAMS {
@@ -442,7 +634,15 @@ async fn run_tcp(
                     _ => bail!("收到不适用的房间消息"),
                 }
             }
-            message = paced_message(&mut output, &mut pending, budget) => {
+            changed = settings.changed() => {
+                if changed.is_err() {return Ok(())}
+                let next = *settings.borrow_and_update();
+                if next.adaptive.is_some() != pacing.policy.adaptive.is_some() {
+                    tick = probe_tick(next);
+                }
+                pacing.update(next);
+            }
+            message = pending.next(&mut output, &pacing) => {
                 if let Some(message) = message {
                     write(&mut writer, &message).await?;
                 }
@@ -460,6 +660,7 @@ async fn run_tcp(
                     if started.elapsed() < Duration::from_secs(3) {
                         continue;
                     }
+                    pacing.observe(None);
                     stats.probes.lock().expect("probe history").record(None);
                     stats.rtt_us.store(0, Relaxed);
                     stats.remote_received.store(0, Relaxed);
@@ -500,7 +701,7 @@ async fn run_udp(
     mut datagrams: DatagramCircuit,
     mut crypto: DatagramCrypto,
     stats: Arc<Stats>,
-    budget: Option<&Budget>,
+    budget: &Budget,
 ) -> Result<()> {
     let configs: Vec<_> = match mappings {
         RoomMappings::Host(mappings) => mappings
@@ -570,7 +771,7 @@ async fn run_udp(
                     continue;
                 }
                 let frame = crypto.seal(mapping, packet.flow, &body)?;
-                if budget.is_some_and(|b| !b.datagram(frame.len() + ID_LEN)) {
+                if !budget.datagram(frame.len() + ID_LEN) {
                     stats.udp_limited.fetch_add(1, Relaxed);
                     stats.udp_dropped.fetch_add(1, Relaxed);
                     continue;
@@ -623,7 +824,7 @@ fn start_pipe(
     id: u32,
     config: PipeConfig,
     socket: impl Future<Output = Result<TcpStream>> + Send + 'static,
-    output: mpsc::Sender<Message>,
+    output: Output,
     stats: Arc<Stats>,
 ) -> Pipe {
     let (input, receiver) = mpsc::channel(16);
@@ -641,7 +842,7 @@ async fn forward_socket(
     id: u32,
     config: PipeConfig,
     socket: TcpStream,
-    output: mpsc::Sender<Message>,
+    output: Output,
     mut input: mpsc::Receiver<Option<Payload>>,
     stats: Arc<Stats>,
 ) -> Result<()> {
@@ -651,9 +852,15 @@ async fn forward_socket(
     let compression = config.offer.compression();
     let counts = &stats.mappings[config.mapping];
     let send = async {
-        let mut buffer = vec![0; limit.min(config.send_limit)];
+        let mut buffer = vec![0; limit];
         loop {
-            let size = reader.read(&mut buffer).await?;
+            let kib = stats.uplink_kib.load(Relaxed) as usize;
+            let chunk = if kib == 0 {
+                limit
+            } else {
+                (kib * 1024 / 200).min(8192).min(limit)
+            };
+            let size = reader.read(&mut buffer[..chunk]).await?;
             if size == 0 {
                 output.send(Message::End(id)).await?;
                 return Ok(());
@@ -715,24 +922,68 @@ async fn interrupted_upload_wait_keeps_data_before_end() {
         priority: 60,
         max_age: Duration::ZERO,
     });
-    let (tx, mut rx) = mpsc::channel(2);
-    tx.try_send(Message::Data(7, Payload::Raw(vec![1; 4096])))
+    let (tx, mut rx) = Output::new(watch::channel(TrafficPolicy::default()).1);
+    tx.send(Message::Data(7, Payload::Raw(vec![1; 4096])))
+        .await
         .unwrap();
-    tx.try_send(Message::End(7)).unwrap();
-    let mut pending = None;
+    tx.send(Message::End(7)).await.unwrap();
+    let mut pending = Outbox::default();
+    let stats = Stats::default();
+    let pacing = Pacing::new(
+        TrafficPolicy {
+            uplink_kib: Some(32),
+            ..Default::default()
+        },
+        &budget,
+        &stats,
+    );
     budget.reliable(8192).await;
     tokio::select! {
         biased;
-        _ = paced_message(&mut rx, &mut pending, Some(&budget)) => panic!("missing backpressure"),
+        _ = pending.next(&mut rx,&pacing) => panic!("missing backpressure"),
         _ = std::future::ready(()) => {}
     }
-    assert!(pending.is_some());
-    assert!(
-        matches!(paced_message(&mut rx, &mut pending, Some(&budget)).await,
-        Some(Message::Data(7, Payload::Raw(data))) if data == vec![1; 4096])
-    );
+    assert!(!pending.queue.is_empty());
+    assert!(matches!(pending.next(&mut rx,&pacing).await,
+        Some(Message::Data(7, Payload::Raw(data))) if data == vec![1; 4096]));
     assert!(matches!(
-        paced_message(&mut rx, &mut pending, Some(&budget)).await,
+        pending.next(&mut rx, &pacing).await,
         Some(Message::End(7))
     ));
+}
+
+#[tokio::test]
+async fn small_reads_cannot_overtake_their_stream_or_starve_bulk() {
+    let stats = Stats::default();
+    let budget = Budget::new(Policy {
+        rate: 0,
+        priority: 60,
+        max_age: Duration::ZERO,
+    });
+    let mut pacing = Pacing::new(
+        TrafficPolicy {
+            interactive_bytes: 64,
+            ..Default::default()
+        },
+        &budget,
+        &stats,
+    );
+    let (tx, mut rx) = Output::new(watch::channel(pacing.policy).1);
+    for (id, size) in [(1, 1024), (1, 16), (2, 64), (3, 20), (4, 8), (5, 1)] {
+        tx.send(Message::Data(id, Payload::Raw(vec![0; size])))
+            .await
+            .unwrap();
+    }
+    tx.send(Message::End(1)).await.unwrap();
+    let mut pending = Outbox::default();
+    for expected in [2, 3, 4, 1] {
+        let message = pending.next(&mut rx, &pacing).await.unwrap();
+        assert_eq!(stream_id(&message), expected);
+    }
+    assert_eq!(stats.promoted.load(Relaxed), 3);
+    pacing.update(TrafficPolicy::default());
+    for expected in [1, 5, 1] {
+        let message = pending.next(&mut rx, &pacing).await.unwrap();
+        assert_eq!(stream_id(&message), expected);
+    }
 }
