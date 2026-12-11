@@ -18,7 +18,8 @@ use tokio::{
 
 const USAGE: &str = "perf-probe [--path quic|mixed|both] [--corpus repeated|random|both] \
 [--limit-kib 1024] [--seconds 2] [--streams 3] [--chunk 8192] \
-[--compression off|lz4|both] [--min-bytes 256]";
+[--compression off|lz4|both] [--min-bytes 256]\n\
+perf-probe --target <TCP 回显地址> [--corpus repeated|random|both] [--seconds 2] [--streams 3]";
 const BLOCK_BYTES: usize = 32 * 1024;
 const IN_FLIGHT_BLOCKS: usize = 4;
 const PING_BYTES: usize = 64;
@@ -116,6 +117,7 @@ impl Codec {
 }
 
 struct Settings {
+    target: Option<SocketAddr>,
     paths: Vec<Path>,
     corpora: Vec<Corpus>,
     bandwidth: u32,
@@ -129,6 +131,7 @@ struct Settings {
 impl Settings {
     fn parse() -> Result<Option<Self>> {
         let mut settings = Self {
+            target: None,
             paths: vec![Path::Quic, Path::Mixed],
             corpora: vec![Corpus::Repeated, Corpus::Random],
             bandwidth: 1024 * 1024,
@@ -139,13 +142,28 @@ impl Settings {
             min_bytes: 256,
         };
         let mut args = std::env::args().skip(1);
+        let mut local_option = None;
         while let Some(flag) = args.next() {
             if flag == "--help" {
                 println!("{USAGE}");
                 return Ok(None);
             }
             let value = args.next().context(USAGE)?;
+            if matches!(
+                flag.as_str(),
+                "--path" | "--limit-kib" | "--chunk" | "--compression" | "--min-bytes"
+            ) {
+                local_option = Some(flag.clone());
+            }
             match flag.as_str() {
+                "--target" => {
+                    let target = value.parse::<SocketAddr>().context("无效的 TCP 回显地址")?;
+                    ensure!(
+                        target.port() != 0 && !target.ip().is_unspecified(),
+                        "TCP 回显地址需指定有效的 IP 和端口"
+                    );
+                    settings.target = Some(target);
+                }
                 "--path" => {
                     settings.paths = match value.as_str() {
                         "quic" => vec![Path::Quic],
@@ -211,6 +229,9 @@ impl Settings {
                 _ => bail!("{USAGE}"),
             }
         }
+        if let (Some(_), Some(flag)) = (settings.target, local_option) {
+            bail!("{flag} 仅适用于本地模拟压测，已有映射的设置请在 Linker 中修改");
+        }
         if settings
             .codecs
             .iter()
@@ -233,6 +254,25 @@ async fn main() -> Result<()> {
     let Some(settings) = Settings::parse()? else {
         return Ok(());
     };
+    if let Some(target) = settings.target {
+        println!(
+            "scope=target target={target} load_ms={} streams={} ping_bytes={} ping_interval_ms={}",
+            settings.duration.as_millis(),
+            settings.streams,
+            PING_BYTES,
+            PING_INTERVAL.as_millis(),
+        );
+        for &corpus in &settings.corpora {
+            let prefix = format!("target={target} corpus={}", corpus.name());
+            timeout(
+                settings.duration + Duration::from_secs(20),
+                measure_target(target, &settings, corpus, &prefix, || Ok(None)),
+            )
+            .await
+            .context("整轮压测超时")??;
+        }
+        return Ok(());
+    }
     println!(
         "scope=loopback relay_limit_Bps_per_direction={} load_ms={} streams={} ping_bytes={} ping_interval_ms={}",
         settings.bandwidth,
@@ -312,13 +352,6 @@ async fn measure(
         },
     )
     .await?;
-    ensure!(
-        host.link_snapshot().path == Some(RelayPath::Quic)
-            && guest.link_snapshot().path == Some(path.guest_path()),
-        "建立的线路与压测配置不匹配"
-    );
-    let mut latency_socket = connect(guest.address()).await?;
-    ping(&mut latency_socket, 0).await?;
     let prefix = format!(
         "path={} corpus={} chunk_bytes={chunk} compression={} min_bytes={}",
         path.name(),
@@ -326,19 +359,40 @@ async fn measure(
         codec.name(),
         settings.min_bytes,
     );
+    measure_target(guest.address(), settings, corpus, &prefix, || {
+        ensure!(
+            host.link_snapshot().path == Some(RelayPath::Quic)
+                && guest.link_snapshot().path == Some(path.guest_path()),
+            "实际线路与压测配置不匹配"
+        );
+        endpoint_sample(&host, &guest).map(Some)
+    })
+    .await
+}
+
+async fn measure_target(
+    target: SocketAddr,
+    settings: &Settings,
+    corpus: Corpus,
+    prefix: &str,
+    sample: impl Fn() -> Result<Option<EndpointSample>>,
+) -> Result<()> {
+    let mut latency_socket = connect(target).await?;
+    ping(&mut latency_socket, 0).await?;
     let idle_started = Instant::now();
-    let idle_before = endpoint_sample(&host, &guest)?;
+    let idle_before = sample()?;
     let idle = latency_samples(&mut latency_socket, idle_started + IDLE, 1).await?;
-    let idle_after = endpoint_sample(&host, &guest)?;
-    print_latency(&prefix, "idle", idle);
-    idle_after.print_delta(&idle_before, &prefix, "idle")?;
+    print_latency(prefix, "idle", idle);
+    if let (Some(before), Some(after)) = (idle_before, sample()?) {
+        after.print_delta(&before, prefix, "idle")?;
+    }
 
     let mut streams = Vec::with_capacity(settings.streams);
     for _ in 0..settings.streams {
-        streams.push(connect(guest.address()).await?);
+        streams.push(connect(target).await?);
     }
     let started = Instant::now();
-    let before = endpoint_sample(&host, &guest)?;
+    let before = sample()?;
     let deadline = started + settings.duration;
     let mut workers = JoinSet::new();
     for (index, stream) in streams.into_iter().enumerate() {
@@ -356,20 +410,16 @@ async fn measure(
         Ok::<_, anyhow::Error>((bytes_inside, bytes_total))
     };
     let (loaded, (inside, total)) = tokio::try_join!(latency, collect)?;
-    ensure!(
-        host.link_snapshot().path == Some(RelayPath::Quic)
-            && guest.link_snapshot().path == Some(path.guest_path()),
-        "压测期间线路发生切换"
-    );
     // Exclude the small probe and the drain period from the load-window goodput.
     let goodput = inside as f64 / settings.duration.as_secs_f64();
-    let after = endpoint_sample(&host, &guest)?;
-    print_latency(&prefix, "loaded", loaded);
+    print_latency(prefix, "loaded", loaded);
     println!(
         "{prefix} confirmed_payload_B_per_direction={inside} verified_payload_B_per_direction_with_drain={total} goodput_Bps_per_direction={goodput:.0} elapsed_with_drain_ms={}",
         started.elapsed().as_millis(),
     );
-    after.print_delta(&before, &prefix, "loaded_with_drain")?;
+    if let (Some(before), Some(after)) = (before, sample()?) {
+        after.print_delta(&before, prefix, "loaded_with_drain")?;
+    }
     Ok(())
 }
 

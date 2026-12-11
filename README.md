@@ -96,4 +96,4 @@ cargo test --locked --test udp
 cargo run --release --locked --example perf-probe -- --path both --corpus both --chunk 1024,8192 --compression both --min-bytes 256
 ```
 
-探针在回环网启动实际中继和房间，用并发回显负载测量有效吞吐及小包尾延迟。参数、口径和阶段 4 记录见[性能基线](docs/performance.md)。
+探针在回环网启动实际中继和房间，用并发回显负载测量有效吞吐及小包尾延迟。参数和本地基线见[性能基线](docs/performance.md)。已开房后也可直接测量 TCP／UDP 游戏地址，见[跨网探针记录](docs/wan-performance.md)。
