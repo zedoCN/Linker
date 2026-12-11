@@ -3,6 +3,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+const DECREASE_HOLD: Duration = Duration::from_secs(2);
 const MAX_KIB: u32 = u32::MAX / 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +34,7 @@ pub struct Adaptive {
     pub min_kib: u32,
     pub start_kib: u32,
     pub target_ms: u16,
+    pub queue_guard: bool,
 }
 
 impl Default for Adaptive {
@@ -41,6 +43,7 @@ impl Default for Adaptive {
             min_kib: 32,
             start_kib: 256,
             target_ms: 35,
+            queue_guard: false,
         }
     }
 }
@@ -89,11 +92,13 @@ pub enum Decision {
     Hold,
     Decrease,
     Timeout,
+    Guard,
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
 pub struct Feedback {
     pub decision: Decision,
+    pub guard_cuts: u64,
     pub queue_ms: Option<u64>,
     pub delivered_kib_s: Option<u64>,
 }
@@ -105,6 +110,7 @@ pub(crate) struct Controller {
     high: bool,
     growth_wait: Duration,
     cruising: bool,
+    guarded: bool,
     last_peer: Option<(u64, tokio::time::Instant)>,
     pub feedback: Feedback,
 }
@@ -118,6 +124,7 @@ impl Controller {
             high: false,
             growth_wait: Duration::ZERO,
             cruising: false,
+            guarded: false,
             last_peer: None,
             feedback: Feedback::default(),
         }
@@ -134,6 +141,14 @@ impl Controller {
     // The authenticated peer reports raw delivered bytes, including decompressed
     // data. This is a goodput estimate, never a trusted sending allowance.
     pub(crate) fn peer_report(&mut self, bytes: u64, now: tokio::time::Instant) {
+        // With fast probes, accumulate at least 100 ms of delivery before
+        // updating the estimate instead of discarding every short interval.
+        if let Some((last, at)) = self.last_peer
+            && bytes >= last
+            && now.duration_since(at) < Duration::from_millis(100)
+        {
+            return;
+        }
         self.feedback.delivered_kib_s =
             self.last_peer.replace((bytes, now)).and_then(|(last, at)| {
                 let elapsed = now.duration_since(at);
@@ -145,6 +160,43 @@ impl Controller {
                         as u64,
                 )
             });
+    }
+
+    // Fast probes can observe the same backlog repeatedly before a cut
+    // takes effect. Allow at least 250 ms of feedback before cutting again.
+    fn cooling_down(&self) -> bool {
+        self.growth_wait > DECREASE_HOLD - Duration::from_millis(250)
+    }
+
+    fn decrease(&mut self, minimum: u32) {
+        self.rate = (self.rate * 3 / 4).max(minimum);
+        self.growth_wait = DECREASE_HOLD;
+        self.cruising = true;
+    }
+
+    // An outstanding probe provides a lower bound on RTT, not a measured
+    // loss or timeout. Cut once and wait for that exact probe to complete.
+    pub(crate) fn guard(&mut self, age: Duration, sent: u64, elapsed: Duration) -> bool {
+        let (Some(auto), Some(base)) = (self.policy.adaptive, self.baseline) else {
+            return false;
+        };
+        let target = Duration::from_millis(auto.target_ms.into());
+        if !auto.queue_guard
+            || self.guarded
+            || self.rate <= auto.min_kib
+            || self.cooling_down()
+            || age <= base + target
+            || (!self.high && age < base + target * 2)
+            || elapsed.is_zero()
+            || (sent as f64) < self.rate as f64 * 1024. * elapsed.as_secs_f64() * 0.65
+        {
+            return false;
+        }
+        self.guarded = true;
+        self.decrease(auto.min_kib);
+        self.feedback.decision = Decision::Guard;
+        self.feedback.guard_cuts += 1;
+        true
     }
 
     pub(crate) fn sample(&mut self, rtt: Option<Duration>, sent: u64, elapsed: Duration) {
@@ -164,14 +216,24 @@ impl Controller {
         let utilization =
             sent as f64 / (self.rate as f64 * 1024. * elapsed.as_secs_f64().max(0.001));
         let high = queue.is_none_or(|q| q > target);
-        self.feedback.decision = if elapsed < Duration::from_millis(100) {
+        let guarded = std::mem::take(&mut self.guarded);
+        let minimum_ms = if auto.queue_guard { 20 } else { 100 };
+        self.feedback.decision = if guarded {
+            if rtt.is_none() {
+                Decision::Timeout
+            } else {
+                Decision::Guard
+            }
+        } else if elapsed < Duration::from_millis(minimum_ms) {
             Decision::Sampling
         } else if utilization < 0.35 {
             Decision::Idle
-        } else if high && !draining && (self.high || queue.is_none_or(|q| q >= target * 2)) {
-            self.rate = (self.rate * 3 / 4).max(auto.min_kib);
-            self.growth_wait = Duration::from_secs(2);
-            self.cruising = true;
+        } else if high
+            && !draining
+            && (!auto.queue_guard || !self.cooling_down() || rtt.is_none())
+            && (self.high || queue.is_none_or(|q| q >= target * 2))
+        {
+            self.decrease(auto.min_kib);
             if queue.is_some() {
                 Decision::Decrease
             } else {
@@ -195,7 +257,7 @@ impl Controller {
         } else {
             Decision::Hold
         };
-        self.high = high && utilization >= 0.35;
+        self.high = !guarded && high && utilization >= 0.35;
         if rtt.is_none() {
             self.feedback.delivered_kib_s = None;
             self.last_peer = None;
@@ -268,6 +330,54 @@ mod tests {
             assert!(bad.validate().is_err());
         }
     }
+
+    #[test]
+    fn guard_requires_baseline_and_load_and_only_charges_a_probe_once() {
+        let mut p = TrafficPolicy {
+            adaptive: Some(Adaptive::default()),
+            ..Default::default()
+        };
+        let mut c = Controller::new(p);
+        let ms = Duration::from_millis;
+        c.sample(Some(ms(100)), 0, ms(250));
+        assert!(!c.guard(ms(250), 65536, ms(250)));
+        p.adaptive.as_mut().unwrap().queue_guard = true;
+        c.configure(p);
+        assert!(!c.guard(ms(250), 65536, ms(250)));
+        c.sample(Some(ms(100)), 0, ms(250));
+        assert!(!c.guard(ms(135), 65536, ms(250)));
+        assert!(!c.guard(ms(170), 512, ms(250)));
+        assert!(!c.guard(ms(150), 65536, ms(250)));
+        assert!(c.guard(ms(170), 65536, ms(250)));
+        assert_eq!(c.rate, 192);
+        assert!(!c.guard(ms(250), 65536, ms(250)));
+        c.sample(Some(ms(280)), 65536, ms(300));
+        assert_eq!(c.rate, 192);
+        assert_eq!(c.feedback.guard_cuts, 1);
+        assert_eq!(c.feedback.queue_ms, Some(180));
+        assert!(!c.guard(ms(250), 65536, ms(250)));
+        c.sample(Some(ms(300)), 65536, ms(100));
+        assert_eq!(c.rate, 192);
+        c.sample(Some(ms(100)), 65536, ms(150));
+        assert!(c.guard(ms(170), 65536, ms(250)));
+        c.sample(None, 65536, ms(3000));
+        assert_eq!(c.rate, 144);
+        assert_eq!(c.feedback.decision, Decision::Timeout);
+        assert_eq!(c.feedback.queue_ms, None);
+    }
+
+    #[test]
+    fn short_peer_reports_accumulate_until_the_rate_window_is_full() {
+        let mut c = Controller::new(TrafficPolicy::default());
+        let ms = Duration::from_millis;
+        let now = tokio::time::Instant::now();
+        c.peer_report(0, now);
+        c.peer_report(5120, now + ms(50));
+        assert_eq!(c.feedback.delivered_kib_s, None);
+        c.peer_report(10240, now + ms(100));
+        assert_eq!(c.feedback.delivered_kib_s, Some(100));
+    }
+
     #[test]
     fn grows_only_under_load_and_distinguishes_a_spike_from_congestion() {
         let policy = TrafficPolicy {

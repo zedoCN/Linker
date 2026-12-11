@@ -343,12 +343,20 @@ async fn live_traffic_policy_does_not_reconnect_or_reorder_an_open_socket() -> R
             udp_priority: 0,
             ..Default::default()
         };
-        for policy in [
+        let policies = [
             TrafficPolicy::default(),
             fixed,
             auto,
+            TrafficPolicy {
+                adaptive: Some(Adaptive {
+                    queue_guard: true,
+                    ..Default::default()
+                }),
+                ..auto
+            },
             TrafficPolicy::default(),
-        ] {
+        ];
+        for policy in policies {
             guest.set_traffic(policy)?;
             host.set_traffic(policy)?;
             assert!(
@@ -374,7 +382,7 @@ async fn live_traffic_policy_does_not_reconnect_or_reorder_an_open_socket() -> R
             }
         }
         socket.shutdown().await?;
-        assert_eq!(server.await??, 4 * 32768);
+        assert_eq!(server.await??, policies.len() as u64 * 32768);
         endpoint.close(0u8.into(), b"done");
         relay.await?;
         Ok(())

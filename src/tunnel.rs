@@ -347,6 +347,15 @@ impl<'a> Pacing<'a> {
         self.publish();
     }
 
+    fn guard(&mut self, age: Duration) {
+        let sent = self.budget.used().wrapping_sub(self.used);
+        if self.controller.guard(age, sent, self.last.elapsed()) {
+            self.budget
+                .configure(self.controller.rate * 1024, self.policy.udp_priority);
+            self.publish();
+        }
+    }
+
     fn observe(&mut self, rtt: Option<Duration>) {
         if self.policy.adaptive.is_none() {
             return;
@@ -503,7 +512,9 @@ impl Outbox {
 }
 
 fn probe_tick(policy: TrafficPolicy) -> tokio::time::Interval {
-    let mut tick = interval(if policy.adaptive.is_some() {
+    let mut tick = interval(if policy.adaptive.is_some_and(|a| a.queue_guard) {
+        Duration::from_millis(50)
+    } else if policy.adaptive.is_some() {
         Duration::from_millis(250)
     } else {
         Duration::from_secs(1)
@@ -567,6 +578,7 @@ async fn run_tcp(
     let mut tick = probe_tick(pacing.policy);
     let mut ping = None::<(u64, Instant)>;
     let mut next_ping = 1u64;
+    let mut last_probe = None::<(Instant, u64)>;
 
     loop {
         stats.connections.store(pipes.len() as u32, Relaxed);
@@ -637,7 +649,9 @@ async fn run_tcp(
             changed = settings.changed() => {
                 if changed.is_err() {return Ok(())}
                 let next = *settings.borrow_and_update();
-                if next.adaptive.is_some() != pacing.policy.adaptive.is_some() {
+                if next.adaptive != pacing.policy.adaptive || next.uplink_kib != pacing.policy.uplink_kib {
+                    last_probe = None;
+                    ping = None;
                     tick = probe_tick(next);
                 }
                 pacing.update(next);
@@ -658,6 +672,7 @@ async fn run_tcp(
             _ = tick.tick() => {
                 if let Some((_, started)) = ping {
                     if started.elapsed() < Duration::from_secs(3) {
+                        pacing.guard(started.elapsed());
                         continue;
                     }
                     pacing.observe(None);
@@ -666,6 +681,15 @@ async fn run_tcp(
                     stats.remote_received.store(0, Relaxed);
                     stats.remote_relay_rtt_us.store(0, Relaxed);
                     stats.remote_relay_path.store(0, Relaxed);
+                }
+                if pacing.policy.adaptive.is_some_and(|a| a.queue_guard) {
+                    let used = pacing.budget.used();
+                    if let Some((last, previous)) = last_probe
+                        && last.elapsed() < Duration::from_millis(250)
+                        && used == previous {
+                        continue;
+                    }
+                    last_probe = Some((Instant::now(),used));
                 }
                 let started = Instant::now();
                 write(&mut writer, &Message::Ping {
