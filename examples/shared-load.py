@@ -253,7 +253,7 @@ def endpoint(address):
     return host, int(port)
 
 
-async def interaction(address, start, end):
+async def interaction(address, start, end, step):
     """Independent fixed-rate 64-byte messages, even while earlier replies are late."""
     reader, writer = await asyncio.open_connection(*address)
     writer.write(TCP_STREAM_ID.pack(INTERACTIVE_ID))
@@ -290,11 +290,16 @@ async def interaction(address, start, end):
         await writer.wait_closed()
     if not sent:
         raise RuntimeError("no interactive messages sent")
-    return {
+    result = {
         "sent": len(sent), "echoed": len(delays),
         "rtt_p95_ms": udp_load.percentile(sorted(delays), 0.95),
         "delivery_within_ms": udp_load.deadline_delivery(delays, len(sent)),
     }
+    if step is not None:
+        result["step"] = udp_load.step_delivery([
+            (when, delays[i] if i < len(delays) else None) for i, when in enumerate(sent)
+        ], step)
+    return result
 
 
 async def measure(args, room, echo, limiter):
@@ -303,10 +308,12 @@ async def measure(args, room, echo, limiter):
     echo.end = echo.start + args.seconds
     mappings = {next(iter(m["offer"])): endpoint(m["address"]) for m in room["mappings"]}
     jobs = {}
+    step = None
     if args.lane_step_kib:
-        limiter.step = (echo.start + args.seconds / 2, args.lane_step_kib * 1024)
+        step = echo.start + args.seconds / 2
+        limiter.step = (step, args.lane_step_kib * 1024)
     if args.interaction:
-        jobs["interaction"] = asyncio.create_task(interaction(mappings["tcp"], echo.start, echo.end))
+        jobs["interaction"] = asyncio.create_task(interaction(mappings["tcp"], echo.start, echo.end, step))
     if args.load != "udp":
         jobs["tcp"] = asyncio.gather(
             *(tcp_load(mappings["tcp"], i, echo.start, echo.end) for i in range(args.streams))
@@ -314,7 +321,7 @@ async def measure(args, room, echo, limiter):
     if args.load != "tcp":
         jobs["udp"] = asyncio.create_task(udp_load.probe(
             *mappings["udp"], args.seconds, args.pps, args.sources, args.size, DRAIN_SECONDS,
-            start=echo.start, marker=echo.marker,
+            start=echo.start, marker=echo.marker, step=step,
         ))
     try:
         results = dict(zip(jobs, await asyncio.gather(*jobs.values())))
@@ -475,7 +482,9 @@ async def run_path(args, path):
                 joined = await asyncio.to_thread(guest.request, "/api/join", {
                     "invite": invite, "uplink_kib": args.uplink_kib,
                     "policy": "tcp_only" if path == "mixed" else "prefer_udp",
-                    "adaptive": {"start_kib": args.auto_start_kib, "target_ms": args.queue_target_ms}
+                    "adaptive": {"start_kib": args.auto_start_kib, "target_ms": args.queue_target_ms,
+                                 "min_kib": args.auto_min_kib or 32,
+                                 **({"queue_guard": True} if args.queue_guard else {})}
                     if args.auto_start_kib else None,
                     "interactive_bytes": args.interactive_bytes, "udp_priority": args.guest_udp_priority,
                 })
@@ -505,7 +514,9 @@ async def run_path(args, path):
                     config = current.get("traffic", {})
                     if (config.get("interactive_bytes") != args.interactive_bytes
                             or config.get("udp_priority") != args.guest_udp_priority
-                            or bool(config.get("adaptive")) != bool(args.auto_start_kib)):
+                            or bool(config.get("adaptive")) != bool(args.auto_start_kib)
+                            or (args.auto_start_kib and config["adaptive"]["min_kib"] != (args.auto_min_kib or 32))
+                            or bool((config.get("adaptive") or {}).get("queue_guard")) != args.queue_guard):
                         raise RuntimeError("guest did not accept the requested traffic policy")
                 if args.interaction:
                     results["interaction"]["promoted_blocks"] = counters.get("promoted")
@@ -578,6 +589,8 @@ def main():
     parser.add_argument("--interaction", action="store_true", help="add a 20 Hz TCP echo flow of 64-byte messages")
     parser.add_argument("--interactive-bytes", type=int, default=0, help="guest TCP priority threshold")
     parser.add_argument("--auto-start-kib", type=int, help="enable adaptive rate with this starting budget")
+    parser.add_argument("--auto-min-kib", type=int, help="minimum adaptive budget per member (default 32)")
+    parser.add_argument("--queue-guard", action="store_true", help="enable early congestion response with adaptive pacing")
     parser.add_argument("--queue-target-ms", type=int, default=35)
     parser.add_argument("--guest-udp-priority", type=int, default=60)
     parser.add_argument("--udp-priority", type=int, help="relay UDP priority percentage")
@@ -593,6 +606,8 @@ def main():
         and args.seconds * args.pps * args.sources * args.size <= udp_load.MAX_BYTES
         and (args.uplink_kib is None or 32 <= args.uplink_kib <= 4194303)
         and (args.lane_step_kib is None or (args.lane_kib and 32 <= args.lane_step_kib <= 65536))
+        and (args.auto_min_kib is None or (args.auto_start_kib and 32 <= args.auto_min_kib <= args.auto_start_kib))
+        and (not args.queue_guard or args.auto_start_kib is not None)
         and (args.auto_start_kib is None or 32 <= args.auto_start_kib <= (args.uplink_kib or 8192))
         and 5 <= args.queue_target_ms <= 500 and 0 <= args.interactive_bytes <= 2048
         and 0 <= args.guest_udp_priority <= 90

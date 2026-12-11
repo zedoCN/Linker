@@ -95,7 +95,25 @@ def deadline_delivery(samples, sent):
     return result
 
 
-async def probe(host, port, seconds, pps, sources, size, drain, *, start=None, marker=None):
+def step_delivery(samples, step):
+    """Group by original send time, retaining missing and late messages."""
+    summary = {}
+    for name, low, high in [
+        ("before", float("-inf"), step),
+        ("first_2s", step, step + 2),
+        ("after_2s", step + 2, float("inf")),
+    ]:
+        values = [delay for when, delay in samples if low <= when < high]
+        delays = sorted(delay for delay in values if delay is not None)
+        summary[name] = {
+            "sent": len(values), "received": len(delays),
+            "rtt_p95_ms": percentile(delays, 0.95), "rtt_max_ms": percentile(delays, 1),
+            "delivery_within_ms": deadline_delivery(delays, len(values)),
+        }
+    return summary
+
+
+async def probe(host, port, seconds, pps, sources, size, drain, *, start=None, marker=None, step=None):
     loop = asyncio.get_running_loop()
     if marker is None:
         marker = secrets.token_bytes(8)
@@ -121,7 +139,7 @@ async def probe(host, port, seconds, pps, sources, size, drain, *, start=None, m
         delays = sorted(delay for flow in flows for delay in flow.samples.values())
         sent = sum(len(flow.sent) for flow in flows)
         in_window = sum(flow.in_window for flow in flows)
-        return {
+        result = {
             "seconds": seconds,
             "drain_ms": round(drain * 1000),
             "sources": sources,
@@ -149,6 +167,11 @@ async def probe(host, port, seconds, pps, sources, size, drain, *, start=None, m
                 for flow in flows
             ],
         }
+        if step is not None:
+            result["step"] = step_delivery([
+                (when, flow.samples.get(i)) for flow in flows for i, when in enumerate(flow.sent)
+            ], step)
+        return result
     finally:
         for flow in flows:
             flow.transport.close()
