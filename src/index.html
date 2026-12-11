@@ -17,6 +17,13 @@
   <main>
     <template id="traffic-template">
       <div class="traffic-grid">
+        <label>策略预设<select name="preset">
+          <option value="">自定义</option>
+          <option value="balanced">均衡</option>
+          <option value="latency">低延迟</option>
+          <option value="weak">弱网保守启动</option>
+          <option value="bulk">吞吐优先</option>
+        </select></label>
         <label>本机上行调度<select name="rate_mode">
           <option value="off">不限速</option><option value="fixed">固定上限</option><option value="auto">自动调速</option>
         </select></label>
@@ -24,10 +31,14 @@
         <label data-auto>最低（KiB/s）<input name="min_kib" type="number" min="32" max="4194303" value="32" required></label>
         <label data-auto>起始（KiB/s）<input name="start_kib" type="number" min="32" max="4194303" value="256" required></label>
         <label data-auto>排队目标（ms）<input name="target_ms" type="number" min="5" max="500" value="35" required></label>
+        <label data-auto>排队保护<select name="queue_guard">
+          <option value="off">关闭</option><option value="on">提前降速（实验）</option>
+        </select></label>
         <label data-paced>UDP 优先份额（%）<input name="udp_priority" type="number" min="0" max="90" value="60" required></label>
         <label>TCP 交互优先（字节）<input name="interactive_bytes" type="number" min="0" max="2048" placeholder="关闭"></label>
       </div>
-      <p class="field-hint" data-auto>自动调速会根据端到端 RTT 增量调整每位成员的发送预算。最低值不能超过起始值，起始值不能超过上限。</p>
+      <p class="field-hint">预设会保留已启用的上限，填入的参数仍可修改。</p>
+      <p class="field-hint" data-auto>自动调速根据 RTT 增量调整预算。开启排队保护后，发送期间会更频繁地探测，可能牺牲吞吐。</p>
       <p class="field-hint" data-paced>房主按同时活跃的成员数分摊上行。UDP 可优先使用部分额度，空闲额度共享。</p>
       <p class="field-hint">小块 TCP 消息可优先于其他连接的大块数据发送。可试 128 字节，留空或填 0 关闭。</p>
     </template>

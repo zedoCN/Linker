@@ -131,7 +131,7 @@ function syncTraffic(form) {
   const mode = form.elements.rate_mode.value;
   for (const block of form.querySelectorAll('[data-paced], [data-auto]')) {
     block.hidden = block.hasAttribute('data-auto') ? mode !== 'auto' : mode === 'off';
-    const input = block.querySelector('input');
+    const input = block.querySelector('input, select');
     if (input) input.disabled = block.hidden;
   }
   const cap = form.elements.uplink_kib;
@@ -141,12 +141,35 @@ function syncTraffic(form) {
   form.elements.min_kib.max = start.value || cap.max;
 }
 
+// Presets fill the draft only. The room stores the resulting numbers.
+function trafficPreset(name, fields) {
+  const cap = fields.rate_mode.value === 'off' ? null : Number(fields.uplink_kib.value) || null;
+  if (name === 'bulk') {
+    return {uplink_kib: cap, adaptive: null, udp_priority: cap ? 0 : 60, interactive_bytes: 0};
+  }
+  const weak = name === 'weak';
+  return {
+    uplink_kib: cap ?? 8192,
+    adaptive: {
+      min_kib: 32, start_kib: Math.min(cap ?? 8192, weak ? 128 : 256),
+      target_ms: weak ? 60 : 35, queue_guard: name === 'latency',
+    },
+    udp_priority: weak ? 70 : 60, interactive_bytes: 128,
+  };
+}
+
 for (const group of document.querySelectorAll('.traffic-fields')) {
   group.append(el('traffic-template').content.cloneNode(true));
   const form = group.closest('form');
   syncTraffic(form);
   group.addEventListener('input', event => {
-    if (event.target !== form.elements.uplink_kib || form.elements.uplink_kib.value) syncTraffic(form);
+    const preset = form.elements.preset;
+    if (event.target === preset) {
+      if (preset.value) fillTraffic(form, trafficPreset(preset.value, form.elements));
+    } else {
+      preset.value = '';
+      if (event.target !== form.elements.uplink_kib || form.elements.uplink_kib.value) syncTraffic(form);
+    }
     if (form.id === 'traffic-form') el('traffic-result').textContent = '尚未应用';
   });
   form.addEventListener('reset', () => queueMicrotask(() => syncTraffic(form)));
@@ -159,7 +182,7 @@ function trafficOptions(form) {
     uplink_kib: mode === 'off' ? null : Number(form.get('uplink_kib')),
     adaptive: mode === 'auto' ? {
       min_kib: Number(form.get('min_kib')), start_kib: Number(form.get('start_kib')),
-      target_ms: Number(form.get('target_ms')),
+      target_ms: Number(form.get('target_ms')), queue_guard: form.get('queue_guard') === 'on',
     } : null,
     udp_priority: mode === 'off' ? 60 : Number(form.get('udp_priority')),
     interactive_bytes: Number(form.get('interactive_bytes')),
@@ -174,17 +197,33 @@ function accessOptions(form) {
   };
 }
 
-function editTraffic(policy) {
-  const form = el('traffic-form');
+function fillTraffic(form, policy) {
   const fields = form.elements;
   fields.rate_mode.value = policy.adaptive ? 'auto' : policy.uplink_kib ? 'fixed' : 'off';
   fields.uplink_kib.value = policy.uplink_kib ?? (policy.adaptive ? 8192 : '');
   fields.interactive_bytes.value = policy.interactive_bytes || '';
   fields.udp_priority.value = policy.udp_priority;
+  fields.queue_guard.value = policy.adaptive?.queue_guard ? 'on' : 'off';
   for (const key of ['min_kib', 'start_kib', 'target_ms']) {
     fields[key].value = policy.adaptive?.[key] ?? fields[key].defaultValue;
   }
   syncTraffic(form);
+}
+
+// Status snapshots and live samples may serialize fields in different orders.
+function sameTraffic(a, b) {
+  return b && a.uplink_kib === b.uplink_kib && a.udp_priority === b.udp_priority &&
+    a.interactive_bytes === b.interactive_bytes &&
+    ['min_kib', 'start_kib', 'target_ms', 'queue_guard'].every(key => a.adaptive?.[key] === b.adaptive?.[key]);
+}
+
+function editTraffic(policy) {
+  const form = el('traffic-form');
+  fillTraffic(form, policy);
+  const fields = form.elements;
+  const active = trafficOptions(new FormData(form));
+  fields.preset.value = [...fields.preset.options].find(option => option.value &&
+    sameTraffic(trafficPreset(option.value, fields), active))?.value ?? '';
   el('traffic-result').textContent = '';
 }
 
@@ -273,7 +312,7 @@ function update(sample) {
     el('invite-code').value = '';
   }
   if (sample.room && (sample.generation !== latest?.generation ||
-      JSON.stringify(sample.room.traffic) !== JSON.stringify(latest?.room?.traffic))) {
+      !sameTraffic(sample.room.traffic, latest?.room?.traffic))) {
     editTraffic(sample.room.traffic);
   }
   latest = sample;
@@ -291,7 +330,7 @@ function update(sample) {
   if (!room) return;
   const host = room.role === 'host';
   const policy = room.traffic;
-  const mode = policy.adaptive ? '自动调速' : policy.uplink_kib ? '固定上限' : '不限速';
+  const mode = policy.adaptive?.queue_guard ? '自动调速 · 排队保护' : policy.adaptive ? '自动调速' : policy.uplink_kib ? '固定上限' : '不限速';
   el('traffic-summary').textContent = mode + (policy.uplink_kib ? ' · ' + policy.uplink_kib + ' KiB/s' : '') + (policy.interactive_bytes ? ' · 交互优先 ' + policy.interactive_bytes + ' B' : '');
   el('sample-time').textContent = '更新于 ' + new Date(sample.time_ms).toLocaleTimeString();
   el('room-title').textContent = host ? '房主控制台' : '已加入的房间';
@@ -494,10 +533,11 @@ function members(room) {
     const {feedback, promoted} = member.counters;
     const lines = [];
     if (feedback) {
-      const decision = {sampling: '采样中', idle: '低负载', increase: '提速', decrease: '降速', timeout: '探测超时', hold: '保持'}[feedback.decision];
+      const decision = {sampling: '采样中', idle: '低负载', increase: '提速', decrease: '降速', timeout: '探测超时', guard: '提前降速', hold: '保持'}[feedback.decision];
       const rate = feedback.delivered_kib_s == null ? '—' : feedback.delivered_kib_s + ' KiB/s';
       const delay = feedback.queue_ms == null ? '—' : feedback.queue_ms + ' ms';
       lines.push('自动调速 · ' + decision, '对端实收 ' + rate, 'RTT 增量 ' + delay);
+      if (room.traffic.adaptive?.queue_guard) lines.push('累计提前降速 ' + feedback.guard_cuts + ' 次');
     }
     if (room.traffic.interactive_bytes || promoted) lines.push('累计优先发送 ' + promoted + ' 块');
     mappings.querySelector('.feedback').textContent = lines.join(' · ');
