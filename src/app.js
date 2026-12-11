@@ -127,12 +127,20 @@ function localPorts(value) {
   return ports.map(Number);
 }
 
+function accessOptions(form) {
+  return {
+    policy: form.get('policy'),
+    tcp_links: Number(form.get('tcp_links')) || null,
+    uplink_kib: Number(form.get('uplink_kib')) || null,
+  };
+}
+
 el('host-form').onsubmit = event => {
   event.preventDefault();
   const form = new FormData(event.target);
   action(event.submitter, async () => update(await api('/api/host', {
     relay: form.get('relay').trim(), mappings: hostMappings(),
-    lifetime_minutes: Number(form.get('lifetime')) || null, policy: form.get('policy'), tcp_links: Number(form.get('tcp_links')) || null,
+    lifetime_minutes: Number(form.get('lifetime')) || null, ...accessOptions(form),
   })));
 };
 el('guest-form').onsubmit = event => {
@@ -140,7 +148,7 @@ el('guest-form').onsubmit = event => {
   const form = new FormData(event.target);
   action(event.submitter, async () => {
     update(await api('/api/join', {
-      invite: form.get('invite').trim(), local_ports: localPorts(form.get('port')), policy: form.get('policy'), tcp_links: Number(form.get('tcp_links')) || null,
+      invite: form.get('invite').trim(), local_ports: localPorts(form.get('port')), ...accessOptions(form),
     }));
     event.target.reset();
   });
@@ -320,7 +328,6 @@ function mappingMetrics(mappings, host) {
   const details = document.createElement('details');
   details.className = 'mapping-metrics';
   const summary = document.createElement('summary');
-  summary.textContent = `${mappings.length} 条映射`;
   const list = document.createElement('ul');
   for (const [index, mapping] of mappings.entries()) {
     const item = document.createElement('li');
@@ -395,11 +402,13 @@ function members(room) {
       const budget = udp_budget == null ? '—' : `${udp_budget} B`;
       active.textContent = member.online ? `关联 ${udp_associations} · 原样报文上限 ${budget}` : '—';
       dropped.textContent = `超限 ${udp_oversize} · 丢弃 ${udp_dropped} · 拒收 ${udp_rejected}`;
-      queues.textContent = `其中发送队列满 ${member.counters.udp_send_full} · 接收队列满 ${member.counters.udp_receive_full}`;
+      queues.textContent = `其中发送队列满 ${member.counters.udp_send_full} · 接收队列满 ${member.counters.udp_receive_full} · 上行限速丢弃 ${member.counters.udp_limited}`;
       tag.textContent = member.counters.circuit_tag ? `诊断编号 ${member.counters.circuit_tag}` : '';
     }
     const mappings = row.querySelector('.mapping-metrics');
     mappings.hidden = !member.online;
+    const cap = member.counters.uplink_kib;
+    mappings.querySelector('summary').textContent = room.mappings.length + ' 条映射' + (cap ? ' · 上行 ' + cap + ' KiB/s' : '');
     mappings.querySelector('.probe-delivery').textContent = deliveryNote(member.counters.probe_delivery);
     for (const [mapping, item] of [...mappings.querySelectorAll('li')].entries()) {
       const counts = member.counters.mappings[mapping];

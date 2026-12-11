@@ -41,7 +41,7 @@ impl Budget {
         (f64::from(policy.rate) * 0.01).clamp(MAX_FRAME as f64, 32_768.)
     }
 
-    pub(super) fn chunk(&self) -> usize {
+    pub(crate) fn chunk(&self) -> usize {
         (self.policy.rate as usize / 200).clamp(1, 8192)
     }
 
@@ -60,7 +60,8 @@ impl Budget {
 
     // Exactly one reliable writer per direction. Recheck on wake: a datagram may
     // have used part of the credit while the reliable stream was sleeping.
-    pub(super) async fn reliable(&self, bytes: usize) {
+    pub(crate) async fn reliable(&self, bytes: usize) {
+        debug_assert!(bytes as f64 <= Self::burst(self.policy));
         loop {
             let wait = {
                 let mut credit = self.state.lock().expect("relay credit");
@@ -81,16 +82,22 @@ impl Budget {
     pub(crate) fn datagram(&self, bytes: usize) -> bool {
         let mut credit = self.state.lock().expect("relay credit");
         self.refill(&mut credit, Instant::now());
+        credit.spend_datagram(bytes)
+    }
+}
+
+impl Credit {
+    fn spend_datagram(&mut self, bytes: usize) -> bool {
         let size = bytes as f64;
         // Idle bandwidth belongs to either class. When TCP is waiting, UDP
         // can jump the queue only within its priority share. Charge the SAME
         // bucket, allowing at most one packet of debt to absorb timer jitter.
-        let spare = credit.available >= size + credit.waiting as f64;
-        if !spare && (credit.realtime < size || credit.available < 0.) {
+        let spare = self.available >= size + self.waiting as f64;
+        if !spare && (self.realtime < size || self.available < 0.) {
             return false;
         }
-        credit.available -= size;
-        credit.realtime = (credit.realtime - size).max(0.);
+        self.available -= size;
+        self.realtime = (self.realtime - size).max(0.);
         true
     }
 }
@@ -111,21 +118,16 @@ mod tests {
     fn spare_capacity_is_shared_and_priority_cannot_create_unbounded_credit() {
         for share in [0, 60] {
             let b = budget(share);
-            {
-                let mut credit = b.state.lock().unwrap();
-                credit.waiting = 500;
-                credit.available = 700.;
-                credit.updated += Duration::from_secs(60);
-            }
-            assert!(b.datagram(100));
-            assert_eq!(b.datagram(500), share != 0);
             let mut credit = b.state.lock().unwrap();
+            credit.waiting = 500;
+            credit.available = 700.;
+            assert!(credit.spend_datagram(100));
+            assert_eq!(credit.spend_datagram(500), share != 0);
             credit.realtime = 0.;
             credit.available = 500.;
-            drop(credit);
-            assert!(!b.datagram(500));
-            b.state.lock().unwrap().waiting = 0;
-            assert!(b.datagram(500));
+            assert!(!credit.spend_datagram(500));
+            credit.waiting = 0;
+            assert!(credit.spend_datagram(500));
         }
     }
 

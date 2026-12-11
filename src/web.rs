@@ -300,6 +300,7 @@ impl Session {
 #[derive(Deserialize)]
 struct HostRequest {
     tcp_links: Option<u8>,
+    uplink_kib: Option<u32>,
     relay: String,
     target: Option<SocketAddr>,
     mappings: Option<Vec<HostMapping>>,
@@ -311,6 +312,7 @@ struct HostRequest {
 #[derive(Deserialize)]
 struct JoinRequest {
     tcp_links: Option<u8>,
+    uplink_kib: Option<u32>,
     invite: String,
     local_port: Option<u16>,
     local_ports: Option<Vec<u16>>,
@@ -345,6 +347,7 @@ async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> Web
         RelayOptions {
             policy: body.policy,
             tcp_links: body.tcp_links.or(app.options.tcp_links),
+            uplink_kib: body.uplink_kib.or(app.options.uplink_kib),
             ..app.options.clone()
         },
     )
@@ -368,6 +371,7 @@ async fn join(State(app): State<Arc<App>>, Json(body): Json<JoinRequest>) -> Web
         RelayOptions {
             policy: body.policy,
             tcp_links: body.tcp_links.or(app.options.tcp_links),
+            uplink_kib: body.uplink_kib.or(app.options.uplink_kib),
             ..app.options.clone()
         },
     )

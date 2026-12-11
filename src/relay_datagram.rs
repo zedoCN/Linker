@@ -21,7 +21,7 @@ use tokio::{
 use crate::relay::{Budget, RelayRead, RelayWrite};
 
 const QUEUE: usize = 16;
-const ID_LEN: usize = 16;
+pub(crate) const ID_LEN: usize = 16;
 pub(crate) const MAX_FRAME: usize = crate::mapping::MAX_UDP_PAYLOAD as usize
     + ID_LEN
     + crate::udp_crypto::OVERHEAD

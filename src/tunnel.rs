@@ -20,8 +20,8 @@ use tokio::{
 use crate::{
     codec::{Payload, UDP_RAW_HEADER},
     mapping::{HostMapping, LocalMapping, MAX_MAPPINGS, MappingOffer, RoomMappings},
-    relay::{RelayLink, RelayPath, RelayRead, RelayWrite},
-    relay_datagram::{DatagramCircuit, DatagramMetrics, SendFailure},
+    relay::{Budget, Policy, RelayLink, RelayPath, RelayRead, RelayWrite},
+    relay_datagram::{DatagramCircuit, DatagramMetrics, ID_LEN, SendFailure},
     secure::SecureChannel,
     udp_crypto::{DatagramCrypto, OVERHEAD},
     udp_mapping::{self, Packet, Side},
@@ -129,6 +129,8 @@ pub(crate) struct Stats {
     pub(crate) udp_oversize: AtomicU64,
     pub(crate) udp_dropped: AtomicU64,
     udp_rejected: AtomicU64,
+    udp_limited: AtomicU64,
+    uplink_kib: AtomicU32,
     mapping_count: AtomicU32,
     mappings: [MappingStats; MAX_MAPPINGS],
 }
@@ -151,6 +153,8 @@ pub struct Counters {
     pub udp_receive_full: u64,
     pub circuit_tag: Option<String>,
     pub udp_rejected: u64,
+    pub udp_limited: u64,
+    pub uplink_kib: u32,
     pub mappings: Vec<MappingCounters>,
 }
 
@@ -230,6 +234,8 @@ impl Stats {
             udp_receive_full,
             circuit_tag: metrics.map(|m| m.tag.clone()),
             udp_rejected: self.udp_rejected.load(Relaxed),
+            udp_limited: self.udp_limited.load(Relaxed),
+            uplink_kib: self.uplink_kib.load(Relaxed),
             mappings: self.mappings[..self.mapping_count.load(Relaxed) as usize]
                 .iter()
                 .map(MappingStats::snapshot)
@@ -258,6 +264,7 @@ impl Drop for Task {
 struct PipeConfig {
     mapping: usize,
     offer: MappingOffer,
+    send_limit: usize,
 }
 
 struct Pipe {
@@ -272,7 +279,16 @@ pub(crate) async fn run(
     stats: Arc<Stats>,
     datagrams: DatagramCircuit,
     crypto: DatagramCrypto,
+    uplink_kib: Option<u32>,
 ) -> Result<()> {
+    stats.uplink_kib.store(uplink_kib.unwrap_or(0), Relaxed);
+    let budget = uplink_kib.map(|rate| {
+        Budget::new(Policy {
+            rate: rate * 1024,
+            priority: 60,
+            max_age: Duration::ZERO,
+        })
+    });
     let mapping_count = match &mappings {
         RoomMappings::Host(mappings) => mappings.len(),
         RoomMappings::Guest(mappings) => mappings.len(),
@@ -282,9 +298,26 @@ pub(crate) async fn run(
         .datagram_metrics
         .get_or_init(|| Arc::clone(&datagrams.metrics));
     tokio::select! {
-        result = run_tcp(channel, &mappings, link, Arc::clone(&stats)) => result,
-        result = run_udp(&mappings, datagrams, crypto, stats) => result,
+        result = run_tcp(channel, &mappings, link, Arc::clone(&stats), budget.as_ref()) => result,
+        result = run_udp(&mappings, datagrams, crypto, stats, budget.as_ref()) => result,
     }
+}
+
+// Keep a dequeued message across select! cancellations. Inbound data and
+// control messages remain serviceable while an outbound block waits for credit.
+async fn paced_message(
+    output: &mut mpsc::Receiver<Message>,
+    pending: &mut Option<Message>,
+    budget: Option<&Budget>,
+) -> Option<Message> {
+    if pending.is_none() {
+        *pending = output.recv().await;
+    }
+    if let (Some(budget), Some(Message::Data(_, payload))) = (budget, pending.as_ref()) {
+        // Upper bound for the Noise tag, length, variant and stream id.
+        budget.reliable(payload.encoded_len() + 24).await;
+    }
+    pending.take()
 }
 
 async fn run_tcp(
@@ -292,6 +325,7 @@ async fn run_tcp(
     mappings: &RoomMappings,
     link: Arc<RelayLink>,
     stats: Arc<Stats>,
+    budget: Option<&Budget>,
 ) -> Result<()> {
     let Channel {
         mut reader,
@@ -311,6 +345,7 @@ async fn run_tcp(
     }));
     let (outbound, mut output) = mpsc::channel(TCP_OUTBOUND_QUEUE);
     let (accepted, mut local) = mpsc::channel(16);
+    let send_limit = budget.map_or(usize::MAX, Budget::chunk);
     let mut listeners = JoinSet::new();
     if let RoomMappings::Guest(mappings) = mappings {
         for (mapping, listener) in mappings.iter().enumerate() {
@@ -319,6 +354,7 @@ async fn run_tcp(
                 let config = PipeConfig {
                     mapping,
                     offer: *offer,
+                    send_limit,
                 };
                 let accepted = accepted.clone();
                 listeners.spawn(async move {
@@ -332,6 +368,7 @@ async fn run_tcp(
         }
     }
     drop(accepted);
+    let mut pending = None;
     let mut pipes = HashMap::<u32, Pipe>::new();
     let mut tasks = JoinSet::new();
     let mut next_stream = 1u32;
@@ -374,7 +411,7 @@ async fn run_tcp(
                         let Some(host_map @ HostMapping::Tcp { target, .. }) = mappings.get(usize::from(mapping))
                         else { bail!("TCP 映射无效"); };
                         let target = *target;
-                        let config = PipeConfig { mapping: usize::from(mapping), offer: host_map.offer() };
+                        let config = PipeConfig { mapping: usize::from(mapping), offer: host_map.offer(), send_limit };
                         ensure!(id > last_remote_open, "游戏流标识无效");
                         last_remote_open = id;
                         if pipes.len() == MAX_STREAMS {
@@ -405,7 +442,7 @@ async fn run_tcp(
                     _ => bail!("收到不适用的房间消息"),
                 }
             }
-            message = output.recv() => {
+            message = paced_message(&mut output, &mut pending, budget) => {
                 if let Some(message) = message {
                     write(&mut writer, &message).await?;
                 }
@@ -463,6 +500,7 @@ async fn run_udp(
     mut datagrams: DatagramCircuit,
     mut crypto: DatagramCrypto,
     stats: Arc<Stats>,
+    budget: Option<&Budget>,
 ) -> Result<()> {
     let configs: Vec<_> = match mappings {
         RoomMappings::Host(mappings) => mappings
@@ -532,6 +570,11 @@ async fn run_udp(
                     continue;
                 }
                 let frame = crypto.seal(mapping, packet.flow, &body)?;
+                if budget.is_some_and(|b| !b.datagram(frame.len() + ID_LEN)) {
+                    stats.udp_limited.fetch_add(1, Relaxed);
+                    stats.udp_dropped.fetch_add(1, Relaxed);
+                    continue;
+                }
                 match datagrams.send(&frame) {
                     Ok(()) => stats.transferred(index, raw_len, body.len(), payload.is_compressed()),
                     Err(SendFailure::Full) => {} // Already counted at the access queue.
@@ -608,7 +651,7 @@ async fn forward_socket(
     let compression = config.offer.compression();
     let counts = &stats.mappings[config.mapping];
     let send = async {
-        let mut buffer = vec![0; limit];
+        let mut buffer = vec![0; limit.min(config.send_limit)];
         loop {
             let size = reader.read(&mut buffer).await?;
             if size == 0 {
@@ -663,4 +706,33 @@ fn probe_deadlines_include_timeouts_and_evict_old_samples() {
         (result.samples, result.within_50_ms, result.within_200_ms),
         (60, 0, 2)
     );
+}
+
+#[tokio::test]
+async fn interrupted_upload_wait_keeps_data_before_end() {
+    let budget = Budget::new(Policy {
+        rate: 32 * 1024,
+        priority: 60,
+        max_age: Duration::ZERO,
+    });
+    let (tx, mut rx) = mpsc::channel(2);
+    tx.try_send(Message::Data(7, Payload::Raw(vec![1; 4096])))
+        .unwrap();
+    tx.try_send(Message::End(7)).unwrap();
+    let mut pending = None;
+    budget.reliable(8192).await;
+    tokio::select! {
+        biased;
+        _ = paced_message(&mut rx, &mut pending, Some(&budget)) => panic!("missing backpressure"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(pending.is_some());
+    assert!(
+        matches!(paced_message(&mut rx, &mut pending, Some(&budget)).await,
+        Some(Message::Data(7, Payload::Raw(data))) if data == vec![1; 4096])
+    );
+    assert!(matches!(
+        paced_message(&mut rx, &mut pending, Some(&budget)).await,
+        Some(Message::End(7))
+    ));
 }

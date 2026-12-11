@@ -411,7 +411,7 @@ async def run_path(args, path):
                 invite = (await asyncio.to_thread(host.request, "/api/invite"))["invite"]
                 guest_path = "tcp" if path == "mixed" else "quic"
                 joined = await asyncio.to_thread(guest.request, "/api/join", {
-                    "invite": invite, "policy": "tcp_only" if path == "mixed" else "prefer_udp",
+                    "invite": invite, "uplink_kib": args.uplink_kib, "policy": "tcp_only" if path == "mixed" else "prefer_udp",
                 })
                 async def snapshot():
                     return await asyncio.gather(
@@ -429,6 +429,17 @@ async def run_path(args, path):
                         raise RuntimeError("unexpected number of active TCP/TLS sockets")
                     results["lane_limit_KiBps"] = args.lane_kib
                     results["lane_bytes_including_setup_and_drain"] = limiter.lanes
+                status = await asyncio.to_thread(guest.request, "/api/status")
+                current = status["latest"]["room"]
+                if current is None:
+                    raise RuntimeError("guest lost room during measurement")
+                counters = current["members"][0]["counters"]
+                if args.uplink_kib and counters.get("uplink_kib") != args.uplink_kib:
+                    raise RuntimeError("guest did not apply the requested upload budget")
+                if path == "mixed" and args.tcp_links and current["link"].get("tcp_links") != args.tcp_links:
+                    raise RuntimeError("guest did not use the requested number of TCP/TLS sockets")
+                if "udp" in results:
+                    results["udp"]["guest_upload_limited"] = counters.get("udp_limited")
                 if before != await snapshot():
                     raise RuntimeError("the room member or relay connection changed during measurement")
                 return {
@@ -439,6 +450,7 @@ async def run_path(args, path):
                     "udp_pps_per_source": args.pps if args.load != "tcp" else 0,
                     "tcp_links_requested": args.tcp_links if path == "mixed" else None,
                     "udp_priority_requested_percent": args.udp_priority,
+                    "guest_uplink_KiBps": args.uplink_kib,
                     **results,
                 }
         finally:
@@ -475,6 +487,7 @@ def main():
                         help="guest TCP/TLS connections for the mixed path")
     parser.add_argument("--lane-kib", type=int, default=0,
                         help="pace each physical TLS socket per direction in KiB/s (mixed only)")
+    parser.add_argument("--uplink-kib", type=int, help="pace guest game uploads before transport")
     parser.add_argument("--udp-priority", type=int, help="relay UDP priority percentage")
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
@@ -486,6 +499,7 @@ def main():
         and 1 <= args.sources <= 8 and 1 <= args.pps <= 1000
         and udp_load.HEADER.size <= args.size <= 8192
         and args.seconds * args.pps * args.sources * args.size <= udp_load.MAX_BYTES
+        and (args.uplink_kib is None or 32 <= args.uplink_kib <= 4194303)
         and (args.udp_priority is None or 0 <= args.udp_priority <= 90)
     ):
         parser.error("invalid settings or per-run UDP payload exceeds 64 MiB")

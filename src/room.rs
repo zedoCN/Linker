@@ -53,6 +53,7 @@ pub struct RelayOptions {
     pub credentials: Option<Arc<ClientCredentials>>,
     pub policy: RelayPolicy,
     pub tcp_links: Option<u8>,
+    pub uplink_kib: Option<u32>,
 }
 
 #[derive(Clone, Serialize)]
@@ -148,6 +149,12 @@ async fn initial_link(
     address: &str,
     options: &RelayOptions,
 ) -> Result<(Arc<RelayLink>, Option<&'static str>)> {
+    ensure!(
+        options
+            .uplink_kib
+            .is_none_or(|rate| (32..=4_194_303).contains(&rate)),
+        "每成员上行限速须为 32 到 4194303 KiB/s"
+    );
     if options.policy != RelayPolicy::TcpOnly
         && let Ok(Ok(link)) = timeout(
             Duration::from_millis(1400),
@@ -706,6 +713,7 @@ async fn accept_guests(session: &HostSession, relay: &Arc<RelayLink>, registrati
                 let members = Arc::clone(&session.members);
                 let relay = Arc::clone(relay);
                 let room = session.room;
+                let uplink = session.options.uplink_kib;
                 let mappings = Arc::clone(&session.mappings);
                 guests.spawn(async move {
                     let authorized = timeout(HANDSHAKE_TIMEOUT, async {
@@ -715,7 +723,7 @@ async fn accept_guests(session: &HostSession, relay: &Arc<RelayLink>, registrati
                     if let Ok(Ok((channel, stats, stop, crypto))) = authorized {
                         tokio::select! {
                             _ = stop => {}
-                            _ = tunnel::run(channel, RoomMappings::Host(mappings), relay, stats, circuit.datagrams, crypto) => {}
+                            _ = tunnel::run(channel, RoomMappings::Host(mappings), relay, stats, circuit.datagrams, crypto, uplink) => {}
                         }
                     }
                 });
@@ -1071,7 +1079,7 @@ async fn guest_session(
         let stats = Arc::clone(&session.stats.lock().expect("guest counters"));
         let (target, reason) = tokio::select! {
             result = watch_link(&relay, &mut policy, &session.link, &session.invite.relay, &session.options, &mut monitor) => result,
-            _ = tunnel::run(joined.channel, RoomMappings::Guest(Arc::clone(&session.mappings)), Arc::clone(&relay), stats, joined.datagrams, joined.crypto) => {
+            _ = tunnel::run(joined.channel, RoomMappings::Guest(Arc::clone(&session.mappings)), Arc::clone(&relay), stats, joined.datagrams, joined.crypto, session.options.uplink_kib) => {
                 let accepts_current = relay.path() == RelayPath::Tcp || *policy.borrow() != RelayPolicy::TcpOnly;
                 if accepts_current && relay.probe().await.is_ok() {
                     (Switch::Rejoin, "房间连接中断，尝试重新接入")

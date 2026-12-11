@@ -59,6 +59,8 @@
           </select></label>
           <label>TCP 接入连接数<input name="tcp_links" type="number" min="1" max="4" placeholder="默认 1 条"></label>
           <p class="field-hint">仅对本机 TCP/TLS 生效。单连接限速时可试 2–4 条，每条占一个中继名额。</p>
+          <label>每成员上行限速（KiB/s）<input name="uplink_kib" type="number" min="32" max="4194303" placeholder="不限速"></label>
+          <p class="field-hint">本机上传跑满时，可填实测可用带宽的约 80%。房主需按并发成员数分摊。</p>
           <label>有效期（分钟）<input name="lifetime" type="number" min="1" max="525600" placeholder="留空则在本房间存续时有效"></label>
         </details>
         <button class="primary" type="submit">创建房间</button>
@@ -72,6 +74,8 @@
           </select></label>
           <label>TCP 接入连接数<input name="tcp_links" type="number" min="1" max="4" placeholder="默认 1 条"></label>
           <p class="field-hint">仅对本机 TCP/TLS 生效。单连接限速时可试 2–4 条，每条占一个中继名额。</p>
+          <label>每成员上行限速（KiB/s）<input name="uplink_kib" type="number" min="32" max="4194303" placeholder="不限速"></label>
+          <p class="field-hint">本机上传跑满时，可填实测可用带宽的约 80%。房主需按并发成员数分摊。</p>
           <label>监听端口<input name="port" placeholder="自动分配" aria-describedby="local-ports-help" autocomplete="off"></label>
           <p class="field-hint" id="local-ports-help">有多个映射时，按映射顺序用逗号分隔。留空位置自动分配。</p>
         </details>
