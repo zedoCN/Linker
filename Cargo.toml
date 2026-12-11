@@ -1,0 +1,11 @@
+[package]
+name = "linker"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+
+[dependencies]
+axum = "0.8"
+iroh = "1.7"
+open = "5.4"
+tokio = { version = "1", features = ["macros", "net", "rt"] }
