@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use axum::http::uri::Authority;
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{
     ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig, TransportConfig,
 };
@@ -29,6 +30,7 @@ pub type RouteId = [u8; 16];
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONTROL: usize = 512;
+const ALPN: &[u8] = b"linker-relay/1";
 
 #[derive(Serialize, Deserialize)]
 enum Request {
@@ -69,7 +71,12 @@ impl RelayLink {
         for cert in extra_ca {
             roots.add(cert.clone()).context("中继信任证书无效")?;
         }
-        let mut config = ClientConfig::with_root_certificates(Arc::new(roots))?;
+        let mut tls =
+            rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+        tls.alpn_protocols.push(ALPN.to_vec());
+        let mut config = ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         config.transport_config(Arc::new(transport_config(true)));
 
         timeout(OPEN_TIMEOUT, async {
@@ -157,7 +164,11 @@ pub fn server_endpoint(bind: SocketAddr, cert: &Path, key: &Path) -> Result<Endp
     let chain = certificates(cert)?;
     let mut input = BufReader::new(File::open(key).context("无法打开 TLS 私钥文件")?);
     let key = rustls_pemfile::private_key(&mut input)?.context("TLS 文件中缺少私钥")?;
-    let mut config = ServerConfig::with_single_cert(chain, key)?;
+    let mut tls = rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    tls.alpn_protocols.push(ALPN.to_vec());
+    let mut config = ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
     config.transport_config(Arc::new(transport_config(false)));
     Ok(Endpoint::server(config, bind)?)
 }

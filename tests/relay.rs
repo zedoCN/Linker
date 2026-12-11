@@ -26,6 +26,18 @@ async fn exercise_relay() -> Result<()> {
 
     assert!(RelayLink::connect(&address, &[]).await.is_err());
     let trust = [cert.der().clone()];
+    let mut unversioned = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.der().clone())?;
+    unversioned.set_default_client_config(quinn::ClientConfig::with_root_certificates(
+        std::sync::Arc::new(roots),
+    )?);
+    assert!(
+        unversioned
+            .connect(endpoint.local_addr()?, "localhost")?
+            .await
+            .is_err()
+    );
     let target = RelayLink::connect(&address, &trust).await?;
     let source = RelayLink::connect(&address, &trust).await?;
     assert!(source.join([0; 16]).await.is_err());
