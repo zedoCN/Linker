@@ -9,6 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use linker::{
     identity::Identity,
+    mapping::HostMapping,
     relay::{RelayLimits, RelayLink, RelayPath, quic_endpoint, serve_mixed, tls_server},
     relay_tls::ClientCredentials,
     room::{RelayOptions, RelayPolicy, RoomGuest, RoomHost},
@@ -63,6 +64,14 @@ async fn only_the_client_with_blocked_udp_falls_back_to_tcp_within_five_seconds(
         let target = TcpListener::bind("127.0.0.1:0").await?;
         let target_address = target.local_addr()?;
         let game = tokio::spawn(echo_server(target));
+        let udp_target = UdpSocket::bind("127.0.0.1:0").await?;
+        let udp_address = udp_target.local_addr()?;
+        let udp_game = tokio::spawn(async move {
+            let mut packet = [0; 1024];
+            while let Ok((size, source)) = udp_target.recv_from(&mut packet).await {
+                let _ = udp_target.send_to(&packet[..size], source).await;
+            }
+        });
         let options = RelayOptions {
             trust: vec![cert.der().clone()],
             credentials: Some(Arc::new(ClientCredentials::load(
@@ -72,10 +81,19 @@ async fn only_the_client_with_blocked_udp_falls_back_to_tcp_within_five_seconds(
             ..Default::default()
         };
         let relay_address = address.to_string();
-        let host = RoomHost::open_with(
+        let host = RoomHost::open_mappings(
             Arc::new(Identity::generate()?),
             relay_address.clone(),
-            target_address,
+            vec![
+                HostMapping::Tcp {
+                    target: target_address,
+                },
+                HostMapping::Udp {
+                    target: udp_address,
+                    max_payload: 1024,
+                    idle_seconds: 10,
+                },
+            ],
             None,
             options.clone(),
         )
@@ -101,6 +119,12 @@ async fn only_the_client_with_blocked_udp_falls_back_to_tcp_within_five_seconds(
         echo(&mut old_stream, b"before fault").await?;
         let mut healthy_stream = TcpStream::connect(healthy.address()).await?;
         echo(&mut healthy_stream, b"healthy before").await?;
+        let guest_udp = game_udp(&guest).await?;
+        let healthy_udp = game_udp(&healthy).await?;
+        tokio::try_join!(
+            echo_datagram(&guest_udp, b"guest native"),
+            echo_datagram(&healthy_udp, b"other guest native"),
+        )?;
         let identity = guest.snapshot().id;
 
         *loss.lock().unwrap() = Some(UdpLoss {
@@ -123,17 +147,33 @@ async fn only_the_client_with_blocked_udp_falls_back_to_tcp_within_five_seconds(
             drop_every: 1,
             seen: [0; 2],
         });
-        wait_for_echo(&guest, RelayPath::Tcp)
-            .await
-            .context("UDP fault to working TCP route exceeded five seconds")?;
-        println!(
-            "bidirectional game TCP recovered after {} ms",
-            fault.elapsed().as_millis()
-        );
+        timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                async {
+                    wait_for_echo(&guest, RelayPath::Tcp).await?;
+                    println!("game TCP restored after {} ms", fault.elapsed().as_millis());
+                    Ok::<_, anyhow::Error>(())
+                },
+                async {
+                    loop {
+                        if guest.link_snapshot().path == Some(RelayPath::Tcp)
+                            && echo_datagram(&guest_udp, b"guest framed").await.is_ok()
+                        {
+                            println!("game UDP restored after {} ms", fault.elapsed().as_millis());
+                            break Ok(());
+                        }
+                        sleep(Duration::from_millis(20)).await;
+                    }
+                },
+            )
+        })
+        .await
+        .context("TCP and UDP game probes did not recover within five seconds")??;
         assert_eq!(guest.snapshot().id, identity);
         assert!(guest.link_snapshot().reason.is_some());
         assert_eq!(host.link_snapshot().path, Some(RelayPath::Quic));
         echo(&mut healthy_stream, b"healthy after").await?;
+        echo_datagram(&healthy_udp, b"other guest still native").await?;
         assert!(peers.try_recv().is_err(), "a healthy QUIC access reopened");
         timeout(Duration::from_secs(2), async {
             while !host.snapshot().iter().any(|member| {
@@ -190,9 +230,24 @@ async fn only_the_client_with_blocked_udp_falls_back_to_tcp_within_five_seconds(
         relay.await?;
         proxy.abort();
         game.abort();
+        udp_game.abort();
         Ok(())
     })
     .await?
+}
+
+async fn game_udp(guest: &RoomGuest) -> Result<UdpSocket> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    socket.connect(guest.mappings()[1].address).await?;
+    Ok(socket)
+}
+
+async fn echo_datagram(socket: &UdpSocket, payload: &[u8]) -> Result<()> {
+    socket.send(payload).await?;
+    let mut returned = [0; 1024];
+    let size = timeout(Duration::from_millis(350), socket.recv(&mut returned)).await??;
+    assert_eq!(&returned[..size], payload);
+    Ok(())
 }
 
 async fn wait_for_echo(guest: &RoomGuest, path: RelayPath) -> Result<()> {

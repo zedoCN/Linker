@@ -2,7 +2,10 @@ const el = id => document.getElementById(id);
 let latest = null;
 let samples = [];
 let memberTableKey = '';
+let mappingListKey = '';
 let stream;
+
+const MAX_MAPPINGS = 8;
 
 function message(text, error = false) {
   el('message').textContent = text;
@@ -40,11 +43,67 @@ function selectMode(host) {
 el('show-host').onclick = () => selectMode(true);
 el('show-guest').onclick = () => selectMode(false);
 
+function syncMappingFields() {
+  const fields = [...el('mapping-fields').children];
+  fields.forEach((field, index) => {
+    field.querySelector('legend span').textContent = index + 1;
+    const remove = field.querySelector('.mapping-remove');
+    remove.hidden = fields.length === 1;
+    remove.setAttribute('aria-label', `移除映射 ${index + 1}`);
+  });
+  el('mapping-add').hidden = fields.length >= MAX_MAPPINGS;
+}
+
+function addMappingField(target = '') {
+  const field = el('mapping-template').content.firstElementChild.cloneNode(true);
+  const address = field.querySelector('[name=target]');
+  address.value = target;
+  const protocol = field.querySelector('[name=protocol]');
+  protocol.onchange = () => {
+    const udp = protocol.value === 'udp';
+    const options = field.querySelector('.mapping-options');
+    options.hidden = !udp;
+    for (const input of options.querySelectorAll('input')) input.disabled = !udp;
+  };
+  field.querySelector('.mapping-remove').onclick = () => {
+    const previous = field.previousElementSibling || field.nextElementSibling;
+    field.remove();
+    syncMappingFields();
+    previous?.querySelector('[name=target]').focus();
+  };
+  el('mapping-fields').append(field);
+  syncMappingFields();
+  return address;
+}
+addMappingField('127.0.0.1:25565');
+el('mapping-add').onclick = () => addMappingField().focus();
+
+function hostMappings() {
+  return [...el('mapping-fields').children].map(field => {
+    const target = field.querySelector('[name=target]').value.trim();
+    if (field.querySelector('[name=protocol]').value === 'tcp') return {tcp: {target}};
+    return {udp: {
+      target,
+      max_payload: Number(field.querySelector('[name=max_payload]').value),
+      idle_seconds: Number(field.querySelector('[name=idle_seconds]').value),
+    }};
+  });
+}
+
+function localPorts(value) {
+  if (!value.trim()) return [];
+  const ports = value.split(/[,，]/).map(part => part.trim());
+  if (ports.length > MAX_MAPPINGS || ports.some(port => port && (!/^\d{1,5}$/.test(port) || Number(port) > 65535))) {
+    throw new Error('请用逗号分隔最多 8 个监听端口，每项可留空或填写 0 到 65535。');
+  }
+  return ports.map(Number);
+}
+
 el('host-form').onsubmit = event => {
   event.preventDefault();
   const form = new FormData(event.target);
   action(event.submitter, async () => update(await api('/api/host', {
-    relay: form.get('relay').trim(), target: form.get('target').trim(),
+    relay: form.get('relay').trim(), mappings: hostMappings(),
     lifetime_minutes: Number(form.get('lifetime')) || null, policy: form.get('policy'),
   })));
 };
@@ -52,7 +111,9 @@ el('guest-form').onsubmit = event => {
   event.preventDefault();
   const form = new FormData(event.target);
   action(event.submitter, async () => {
-    update(await api('/api/join', {invite: form.get('invite').trim(), local_port: Number(form.get('port')) || 0, policy: form.get('policy')}));
+    update(await api('/api/join', {
+      invite: form.get('invite').trim(), local_ports: localPorts(form.get('port')), policy: form.get('policy'),
+    }));
     event.target.reset();
   });
 };
@@ -73,7 +134,6 @@ el('copy-invite').onclick = event => action(event.currentTarget, async () => {
   el('invite-code').value = code;
   await copy(el('invite-code'), '邀请已复制。');
 });
-el('copy-address').onclick = () => copy(el('game-address'), '游戏地址已复制。');
 el('leave').onclick = event => action(event.currentTarget, async () => {
   update(await api('/api/leave', {}));
   el('invite-code').value = '';
@@ -95,6 +155,7 @@ function update(sample) {
   if (!latest || sample.generation !== latest.generation) {
     samples = [];
     memberTableKey = '';
+    mappingListKey = '';
     el('invite-code').value = '';
   }
   latest = sample;
@@ -112,10 +173,9 @@ function update(sample) {
   if (!room) return;
   const host = room.role === 'host';
   el('room-title').textContent = host ? '房主控制台' : '已加入的房间';
-  el('guest-link').hidden = host;
   el('host-link').hidden = !host;
   el('invite-controls').hidden = !host;
-  el('game-address').value = room.address || '';
+  renderMappings(room, host);
   el('relay-path').textContent = pathName(room.link.path);
   el('relay-rtt').textContent = milliseconds(room.link.rtt_ms);
   if (!el('room-policy').disabled) el('room-policy').value = room.link.policy;
@@ -127,6 +187,50 @@ function update(sample) {
   draw();
 }
 
+function renderMappings(room, host) {
+  const key = JSON.stringify([room.role, room.mappings]);
+  if (mappingListKey === key) return;
+  mappingListKey = key;
+  const title = el('mapping-heading');
+  title.textContent = host ? '端口映射' : '填入游戏的本地地址';
+  const entries = room.mappings.map((mapping, index) => {
+    const udp = host ? mapping.udp : mapping.offer.udp;
+    const labelText = `${udp ? 'UDP' : 'TCP'} ${index + 1}`;
+    const item = document.createElement('li');
+    const row = document.createElement('div');
+    row.className = 'mapping-address';
+    if (host) {
+      const label = document.createElement('strong');
+      label.textContent = labelText;
+      const address = document.createElement('code');
+      address.textContent = (udp || mapping.tcp).target;
+      row.append(label, address);
+    } else {
+      const label = document.createElement('label');
+      label.textContent = labelText;
+      const address = document.createElement('input');
+      address.readOnly = true;
+      address.value = mapping.address;
+      if (index === 0) address.id = 'game-address';
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = '复制地址';
+      button.setAttribute('aria-label', `复制 ${labelText} 地址`);
+      button.onclick = () => copy(address, '游戏地址已复制。');
+      label.append(address);
+      row.append(label, button);
+    }
+    item.append(row);
+    if (udp) {
+      const meta = document.createElement('small');
+      meta.textContent = `报文上限 ${udp.max_payload} B · 空闲回收 ${udp.idle_seconds} 秒`;
+      item.append(meta);
+    }
+    return item;
+  });
+  el('room-mappings').replaceChildren(...entries);
+}
+
 const pathName = path => path === 'quic' ? 'QUIC' : path === 'tcp' ? 'TCP/TLS' : '—';
 el('room-policy').onchange = event => action(event.currentTarget, async () => {
   await api('/api/policy', {policy: event.currentTarget.value});
@@ -136,9 +240,11 @@ el('room-policy').onchange = event => action(event.currentTarget, async () => {
 const milliseconds = value => value == null ? '—' : `${value.toFixed(1)} ms`;
 function members(room) {
   const host = room.role === 'host';
-  const key = room.role + room.members.map(member => `${member.id}:${member.online}`).join(',');
+  const udp = room.mappings.some(mapping => host ? !!mapping.udp : !!mapping.offer.udp);
+  const key = `${room.role}:${udp}:` + room.members.map(member => `${member.id}:${member.online}`).join(',');
   if (memberTableKey !== key) {
     memberTableKey = key;
+    el('udp-column').hidden = !udp;
     const container = el('members');
     container.replaceChildren();
     const select = el('scope');
@@ -153,6 +259,10 @@ function members(room) {
       row.insertCell();
       row.insertCell();
       row.insertCell();
+      if (udp) {
+        const cell = row.insertCell();
+        cell.append(document.createElement('div'), document.createElement('small'));
+      }
       if (host) {
         const button = document.createElement('button');
         button.textContent = '撤销';
@@ -176,6 +286,13 @@ function members(room) {
     row.cells[3].textContent = member.online && member.counters.remote_relay_path
       ? pathName(member.counters.remote_relay_path) + ' · ' + milliseconds(member.counters.remote_relay_rtt_ms) : '—';
     row.cells[4].textContent = member.online ? member.counters.connections : '—';
+    if (udp) {
+      const {udp_associations, udp_budget, udp_oversize, udp_dropped, udp_rejected} = member.counters;
+      const [active, dropped] = row.cells[5].children;
+      const budget = udp_budget == null ? '—' : `${udp_budget} B`;
+      active.textContent = member.online ? `关联 ${udp_associations} · 线路上限 ${budget}` : '—';
+      dropped.textContent = member.online ? `超限 ${udp_oversize} · 丢弃 ${udp_dropped} · 拒绝 ${udp_rejected}` : '';
+    }
   }
 }
 

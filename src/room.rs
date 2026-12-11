@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
-    net::{Ipv4Addr, SocketAddr},
+    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -11,7 +11,6 @@ use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::{
-    net::TcpListener,
     sync::{oneshot, watch},
     task::JoinSet,
     time::{Instant, sleep, timeout},
@@ -19,10 +18,15 @@ use tokio::{
 
 use crate::{
     identity::{Identity, PublicIdentity, random_bytes},
+    mapping::{
+        HostMapping, LocalMapping, LocalMappingView, MAX_MAPPINGS, MappingOffer, RoomMappings,
+    },
     relay::{Registration, RelayLink, RelayPath, RouteId},
+    relay_datagram::DatagramCircuit,
     relay_tls::ClientCredentials,
     secure::{RoomId, SecureChannel},
-    tunnel::{self, Counters, Message, SocketSide, Stats, Task},
+    tunnel::{self, Counters, Message, Stats, Task},
+    udp_crypto::DatagramCrypto,
 };
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -188,13 +192,14 @@ pub struct RoomHost {
     room: RoomId,
     identity: Arc<Identity>,
     members: Arc<Mutex<Members>>,
+    mappings: Arc<[HostMapping]>,
     task: Task,
 }
 
 pub struct RoomGuest {
     link: LinkState,
     policy: watch::Sender<RelayPolicy>,
-    address: SocketAddr,
+    mappings: Vec<LocalMappingView>,
     id: u32,
     stats: Arc<Mutex<Arc<Stats>>>,
     task: Task,
@@ -235,10 +240,31 @@ impl RoomHost {
         lifetime: Option<Duration>,
         options: RelayOptions,
     ) -> Result<Self> {
+        Self::open_mappings(
+            identity,
+            address,
+            vec![HostMapping::Tcp { target }],
+            lifetime,
+            options,
+        )
+        .await
+    }
+
+    pub async fn open_mappings(
+        identity: Arc<Identity>,
+        address: String,
+        mappings: Vec<HostMapping>,
+        lifetime: Option<Duration>,
+        options: RelayOptions,
+    ) -> Result<Self> {
         ensure!(
-            target.port() != 0 && !target.ip().is_unspecified(),
-            "游戏服务地址无效"
+            (1..=MAX_MAPPINGS).contains(&mappings.len()),
+            "房间需配置 1 到 {MAX_MAPPINGS} 条映射"
         );
+        for mapping in &mappings {
+            mapping.validate()?;
+        }
+        let mappings: Arc<[HostMapping]> = mappings.into();
         let (relay, reason) = initial_link(&address, &options).await?;
         let registration = relay.register().await?;
         let route = registration.id;
@@ -259,7 +285,7 @@ impl RoomHost {
                 identity: Arc::clone(&identity),
                 members: Arc::clone(&members),
                 room,
-                target,
+                mappings: Arc::clone(&mappings),
                 address: address.clone(),
                 options,
                 link: Arc::clone(&link),
@@ -276,6 +302,7 @@ impl RoomHost {
             room,
             identity,
             members,
+            mappings,
             task: Task(runner),
         })
     }
@@ -329,6 +356,10 @@ impl RoomHost {
         Ok(())
     }
 
+    pub fn mappings(&self) -> &[HostMapping] {
+        &self.mappings
+    }
+
     pub fn snapshot(&self) -> Vec<MemberSnapshot> {
         self.members
             .lock()
@@ -369,7 +400,7 @@ struct HostSession {
     identity: Arc<Identity>,
     members: Arc<Mutex<Members>>,
     room: RoomId,
-    target: SocketAddr,
+    mappings: Arc<[HostMapping]>,
     address: String,
     options: RelayOptions,
     link: LinkState,
@@ -407,22 +438,22 @@ async fn accept_guests(session: &HostSession, relay: &Arc<RelayLink>, registrati
     let mut guests = JoinSet::new();
     loop {
         tokio::select! {
-            candidate = relay.accept(registration), if guests.len() < MAX_MEMBERS => {
-                let Ok((reader, writer)) = candidate else { return; };
+            candidate = relay.accept_room(registration), if guests.len() < MAX_MEMBERS => {
+                let Ok(circuit) = candidate else { return; };
                 let identity = Arc::clone(&session.identity);
                 let members = Arc::clone(&session.members);
                 let relay = Arc::clone(relay);
                 let room = session.room;
-                let target = session.target;
+                let mappings = Arc::clone(&session.mappings);
                 guests.spawn(async move {
                     let authorized = timeout(HANDSHAKE_TIMEOUT, async {
-                        let channel = SecureChannel::respond(reader, writer, &identity, room).await?;
-                        authorize(channel, &members).await
+                        let channel = SecureChannel::respond(circuit.read, circuit.write, &identity, room).await?;
+                        authorize(channel, &members, &mappings).await
                     }).await;
-                    if let Ok(Ok((channel, stats, stop))) = authorized {
+                    if let Ok(Ok((channel, stats, stop, crypto))) = authorized {
                         tokio::select! {
                             _ = stop => {}
-                            _ = tunnel::run(channel, SocketSide::Host(target), relay, stats) => {}
+                            _ = tunnel::run(channel, RoomMappings::Host(mappings), relay, stats, circuit.datagrams, crypto) => {}
                         }
                     }
                 });
@@ -438,15 +469,9 @@ impl Members {
         self.expires = self.lifetime.map(|duration| Instant::now() + duration);
     }
 
-    fn allow(
-        &mut self,
-        key: PublicIdentity,
-        credential: [u8; 16],
-    ) -> Result<(u32, Arc<Stats>, oneshot::Receiver<()>)> {
+    fn check(&self, key: PublicIdentity, credential: [u8; 16]) -> Result<()> {
         ensure!(!self.revoked.contains(&key), "该身份已被房主撤销");
-        let id = if let Some(member) = self.members.get(&key) {
-            member.id
-        } else {
+        if !self.members.contains_key(&key) {
             ensure!(
                 self.invitation
                     .is_some_and(|expected| bool::from(expected.ct_eq(&credential)))
@@ -459,6 +484,19 @@ impl Members {
                 self.members.len() + self.revoked.len() < MAX_MEMBERS,
                 "房间已达到成员上限"
             );
+        }
+        Ok(())
+    }
+
+    fn allow(
+        &mut self,
+        key: PublicIdentity,
+        credential: [u8; 16],
+    ) -> Result<(u32, Arc<Stats>, oneshot::Receiver<()>)> {
+        self.check(key, credential)?;
+        let id = if let Some(member) = self.members.get(&key) {
+            member.id
+        } else {
             let id = self.next_id;
             self.next_id += 1;
             id
@@ -480,10 +518,43 @@ impl Members {
 async fn authorize(
     mut channel: tunnel::Channel,
     members: &Mutex<Members>,
-) -> Result<(tunnel::Channel, Arc<Stats>, oneshot::Receiver<()>)> {
-    let Message::Join(credential) = tunnel::receive(&mut channel).await? else {
+    mappings: &[HostMapping],
+) -> Result<(
+    tunnel::Channel,
+    Arc<Stats>,
+    oneshot::Receiver<()>,
+    DatagramCrypto,
+)> {
+    let Message::Join {
+        credential,
+        udp_seed: guest_seed,
+    } = tunnel::receive(&mut channel).await?
+    else {
         bail!("缺少房间加入请求");
     };
+    let preliminary = members
+        .lock()
+        .expect("room members")
+        .check(channel.remote, credential);
+    if let Err(error) = preliminary {
+        tunnel::send(&mut channel, &Message::Denied).await?;
+        return Err(error);
+    }
+    let udp_seed = random_bytes()?;
+    let crypto = DatagramCrypto::from_handshake(guest_seed, udp_seed, true)?;
+    let offers = mappings.iter().map(HostMapping::offer).collect();
+    tunnel::send(
+        &mut channel,
+        &Message::Offer {
+            mappings: offers,
+            udp_seed,
+        },
+    )
+    .await?;
+    ensure!(
+        matches!(tunnel::receive(&mut channel).await?, Message::Prepared),
+        "加入者未确认映射"
+    );
     let decision = members
         .lock()
         .expect("room members")
@@ -491,7 +562,7 @@ async fn authorize(
     match decision {
         Ok((id, stats, stop)) => {
             tunnel::send(&mut channel, &Message::Accepted(id)).await?;
-            Ok((channel, stats, stop))
+            Ok((channel, stats, stop, crypto))
         }
         Err(error) => {
             tunnel::send(&mut channel, &Message::Denied).await?;
@@ -525,20 +596,30 @@ impl RoomGuest {
         local_port: u16,
         options: RelayOptions,
     ) -> Result<Self> {
+        Self::join_mappings(identity, invitation, &[local_port], options).await
+    }
+
+    pub async fn join_mappings(
+        identity: Arc<Identity>,
+        invitation: &str,
+        local_ports: &[u16],
+        options: RelayOptions,
+    ) -> Result<Self> {
         ensure!(invitation.len() <= MAX_INVITE_LENGTH, "邀请码过长");
         let decoded = URL_SAFE_NO_PAD
             .decode(invitation.trim())
             .context("邀请码格式错误")?;
         let invite: Invitation = serde_json::from_slice(&decoded).context("邀请码格式错误")?;
         ensure!(invite.version == 1, "邀请码版本不兼容");
-        let listener = Arc::new(
-            TcpListener::bind((Ipv4Addr::LOCALHOST, local_port))
-                .await
-                .context("无法监听游戏端口，可能已被占用")?,
-        );
-        let address = listener.local_addr()?;
         let (relay, reason) = initial_link(&invite.relay, &options).await?;
-        let (channel, id) = enter_room(&relay, &identity, &invite).await?;
+        let mut joined =
+            enter_room(&relay, &identity, &invite, JoinPlan::Bind(local_ports)).await?;
+        let mappings = joined.locals.take().expect("initial mappings");
+        let views = mappings
+            .iter()
+            .map(LocalMapping::view)
+            .collect::<Result<_>>()?;
+        let id = joined.id;
         let stats = Arc::new(Mutex::new(Arc::new(Stats::default())));
         let link = Arc::new(Mutex::new((Some(Arc::clone(&relay)), reason)));
         let (policy, receiver) = watch::channel(options.policy);
@@ -546,20 +627,21 @@ impl RoomGuest {
             GuestSession {
                 identity,
                 invite,
-                listener,
+                mappings: mappings.into(),
+                offers: joined.offers.clone(),
                 options,
                 link: Arc::clone(&link),
                 stats: Arc::clone(&stats),
                 id,
             },
             relay,
-            channel,
+            joined,
             receiver,
         ));
         Ok(Self {
             link,
             policy,
-            address,
+            mappings: views,
             id,
             stats,
             task: Task(task),
@@ -567,7 +649,11 @@ impl RoomGuest {
     }
 
     pub fn address(&self) -> SocketAddr {
-        self.address
+        self.mappings[0].address
+    }
+
+    pub fn mappings(&self) -> &[LocalMappingView] {
+        &self.mappings
     }
 
     pub fn snapshot(&self) -> MemberSnapshot {
@@ -596,23 +682,86 @@ impl RoomGuest {
     }
 }
 
+struct Joined {
+    channel: tunnel::Channel,
+    id: u32,
+    offers: Vec<MappingOffer>,
+    locals: Option<Vec<LocalMapping>>,
+    datagrams: DatagramCircuit,
+    crypto: DatagramCrypto,
+}
+
+#[derive(Clone, Copy)]
+enum JoinPlan<'a> {
+    Bind(&'a [u16]),
+    Resume(&'a [MappingOffer]),
+}
+
 async fn enter_room(
     relay: &RelayLink,
     identity: &Identity,
     invite: &Invitation,
-) -> Result<(tunnel::Channel, u32)> {
-    let (reader, writer) = relay.join(invite.route).await?;
+    plan: JoinPlan<'_>,
+) -> Result<Joined> {
+    let circuit = relay.join_room(invite.route).await?;
     timeout(HANDSHAKE_TIMEOUT, async {
-        let mut channel =
-            SecureChannel::initiate(reader, writer, identity, invite.room, invite.host)
-                .await
-                .context("无法验证房主身份或建立加密会话")?;
-        tunnel::send(&mut channel, &Message::Join(invite.credential)).await?;
-        match tunnel::receive(&mut channel).await? {
-            Message::Accepted(id) => Ok((channel, id)),
-            Message::Denied => Err(AdmissionDenied.into()),
+        let mut channel = SecureChannel::initiate(
+            circuit.read,
+            circuit.write,
+            identity,
+            invite.room,
+            invite.host,
+        )
+        .await
+        .context("无法验证房主身份或建立加密会话")?;
+        let guest_seed = random_bytes()?;
+        tunnel::send(
+            &mut channel,
+            &Message::Join {
+                credential: invite.credential,
+                udp_seed: guest_seed,
+            },
+        )
+        .await?;
+        let (offers, host_seed) = match tunnel::receive(&mut channel).await? {
+            Message::Offer { mappings, udp_seed } => (mappings, udp_seed),
+            Message::Denied => return Err(AdmissionDenied.into()),
+            _ => bail!("收到无效的房间映射"),
+        };
+        ensure!((1..=MAX_MAPPINGS).contains(&offers.len()), "映射数量无效");
+        let locals = match plan {
+            JoinPlan::Bind(ports) => {
+                ensure!(ports.len() <= offers.len(), "指定的本地端口多于房间映射数");
+                let mut sockets = Vec::with_capacity(offers.len());
+                for (index, &offer) in offers.iter().enumerate() {
+                    sockets.push(
+                        LocalMapping::bind(offer, ports.get(index).copied().unwrap_or(0))
+                            .await
+                            .with_context(|| format!("映射 {} 无法启动", index + 1))?,
+                    );
+                }
+                Some(sockets)
+            }
+            JoinPlan::Resume(expected) => {
+                ensure!(offers == expected, "房间映射已变化，请重新加入");
+                None
+            }
+        };
+        let crypto = DatagramCrypto::from_handshake(guest_seed, host_seed, false)?;
+        tunnel::send(&mut channel, &Message::Prepared).await?;
+        let id = match tunnel::receive(&mut channel).await? {
+            Message::Accepted(id) => id,
+            Message::Denied => return Err(AdmissionDenied.into()),
             _ => bail!("收到无效的房间加入响应"),
-        }
+        };
+        Ok(Joined {
+            channel,
+            id,
+            offers,
+            locals,
+            datagrams: circuit.datagrams,
+            crypto,
+        })
     })
     .await
     .context("房间握手超时")?
@@ -621,7 +770,8 @@ async fn enter_room(
 struct GuestSession {
     identity: Arc<Identity>,
     invite: Invitation,
-    listener: Arc<TcpListener>,
+    mappings: Arc<[LocalMapping]>,
+    offers: Vec<MappingOffer>,
     options: RelayOptions,
     link: LinkState,
     stats: Arc<Mutex<Arc<Stats>>>,
@@ -642,14 +792,14 @@ impl std::error::Error for AdmissionDenied {}
 async fn guest_session(
     session: GuestSession,
     mut relay: Arc<RelayLink>,
-    mut channel: tunnel::Channel,
+    mut joined: Joined,
     mut policy: watch::Receiver<RelayPolicy>,
 ) {
     loop {
         let stats = Arc::clone(&session.stats.lock().expect("guest counters"));
         let (path, reason) = tokio::select! {
             (path, reason) = watch_link(&relay, &mut policy) => (Some(path), reason),
-            _ = tunnel::run(channel, SocketSide::Guest(Arc::clone(&session.listener)), Arc::clone(&relay), stats) => {
+            _ = tunnel::run(joined.channel, RoomMappings::Guest(Arc::clone(&session.mappings)), Arc::clone(&relay), stats, joined.datagrams, joined.crypto) => {
                 if relay.probe().await.is_ok() {
                     (None, "房间连接中断，尝试重新接入")
                 } else {
@@ -666,11 +816,16 @@ async fn guest_session(
                 None => Arc::clone(&relay),
             };
             loop {
-                let attempt = enter_room(&next, &session.identity, &session.invite);
+                let attempt = enter_room(
+                    &next,
+                    &session.identity,
+                    &session.invite,
+                    JoinPlan::Resume(&session.offers),
+                );
                 match timeout(Duration::from_secs(1), attempt).await {
-                    Ok(Ok((channel, id))) => {
-                        ensure!(id == session.id, "成员授权已变化");
-                        break Ok((next, channel));
+                    Ok(Ok(joined)) => {
+                        ensure!(joined.id == session.id, "成员授权已变化");
+                        break Ok((next, joined));
                     }
                     Ok(Err(error)) if error.is::<AdmissionDenied>() => break Err(error),
                     _ => sleep(Duration::from_millis(100)).await,
@@ -690,7 +845,7 @@ async fn guest_session(
             }
         };
         relay = next;
-        channel = next_channel;
+        joined = next_channel;
         *session.stats.lock().expect("guest counters") = Arc::new(Stats::default());
         *session.link.lock().expect("room link") = (Some(Arc::clone(&relay)), Some(reason));
     }

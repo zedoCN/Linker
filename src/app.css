@@ -25,6 +25,15 @@ h2 { font-size: 1.25rem; }
 .tabs button { border: 0; background: transparent; color: var(--muted); min-width: 77px; }
 .tabs button[aria-pressed="true"] { background: #fff; color: #142337; box-shadow: 0 1px 3px #17375b22; }
 form { display: grid; gap: 16px; }
+.mapping-list { display: grid; gap: 10px; }
+.mapping-list > button { justify-self: start; }
+.mapping-field { min-width: 0; margin: 0; padding: 8px 12px 12px; border: 1px solid var(--edge); border-radius: 8px; }
+.mapping-field legend { padding: 0 5px; color: var(--muted); font-size: .82rem; }
+.mapping-basics, .mapping-options { display: grid; gap: 10px; }
+.mapping-basics { grid-template-columns: minmax(80px, .34fr) minmax(0, 1fr); }
+.mapping-options { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 10px; }
+.mapping-remove { margin-top: 10px; }
+.field-hint { margin: 5px 0 0; color: var(--muted); font-size: .82rem; }
 label { display: grid; gap: 6px; color: inherit; font-size: .88rem; font-weight: 650; }
 input, textarea, select, button { font: inherit; color: inherit; }
 input, textarea, select { width: 100%; padding: 9px 11px; min-height: 42px; border: 1px solid #9eb0c7; border-radius: 7px; background: #fff; }
@@ -43,6 +52,14 @@ details label { margin-top: 10px; }
 .action-row { display: flex; align-items: end; gap: 12px; margin: 22px 0; }
 .action-row label { flex: 1; min-width: 0; }
 .action-row button { min-height: 42px; flex: none; }
+.room-mappings { margin: 22px 0; }
+.room-mappings ul { display: grid; gap: 8px; margin: 10px 0 0; padding: 0; list-style: none; }
+.room-mappings li { padding: 10px 12px; border: 1px solid var(--edge); border-radius: 8px; background: #fff; }
+.mapping-address { display: flex; align-items: end; gap: 12px; }
+.mapping-address label { min-width: 0; flex: 1; }
+.mapping-address button { min-height: 42px; flex: none; }
+.mapping-address code { overflow-wrap: anywhere; }
+.room-mappings small, .diagnostics td small { color: var(--muted); }
 .monitor { border-radius: 14px; padding: 22px; background: #12243a; color: #eef5ff; }
 .scope { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .scope select { width: auto; min-height: 38px; color: #142337; }

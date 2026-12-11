@@ -21,6 +21,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use linker::{
     identity::Identity,
+    mapping::{HostMapping, LocalMappingView},
     room::{LinkSnapshot, MemberSnapshot, RelayOptions, RelayPolicy, RoomGuest, RoomHost},
 };
 use serde::{Deserialize, Serialize};
@@ -67,8 +68,16 @@ struct RoomView {
     role: &'static str,
     online: bool,
     address: Option<SocketAddr>,
+    mappings: MappingsView,
     link: LinkSnapshot,
     members: Vec<MemberSnapshot>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum MappingsView {
+    Host(Vec<HostMapping>),
+    Guest(Vec<LocalMappingView>),
 }
 
 type WebResult = std::result::Result<Response, WebError>;
@@ -249,6 +258,7 @@ impl Session {
                 role: "host",
                 online: host.online(),
                 address: None,
+                mappings: MappingsView::Host(host.mappings().to_vec()),
                 link: host.link_snapshot(),
                 members: host.snapshot(),
             },
@@ -258,6 +268,7 @@ impl Session {
                     role: "guest",
                     online: member.online,
                     address: Some(guest.address()),
+                    mappings: MappingsView::Guest(guest.mappings().to_vec()),
                     link: guest.link_snapshot(),
                     members: vec![member],
                 }
@@ -288,7 +299,8 @@ impl Session {
 #[derive(Deserialize)]
 struct HostRequest {
     relay: String,
-    target: SocketAddr,
+    target: Option<SocketAddr>,
+    mappings: Option<Vec<HostMapping>>,
     lifetime_minutes: Option<u32>,
     #[serde(default)]
     policy: RelayPolicy,
@@ -297,7 +309,8 @@ struct HostRequest {
 #[derive(Deserialize)]
 struct JoinRequest {
     invite: String,
-    local_port: u16,
+    local_port: Option<u16>,
+    local_ports: Option<Vec<u16>>,
     #[serde(default)]
     policy: RelayPolicy,
 }
@@ -314,10 +327,16 @@ async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> Web
             "有效期须为 1 到 525600 分钟".into(),
         ));
     }
-    let room = RoomHost::open_with(
+    let mappings = match (body.mappings, body.target) {
+        (Some(mappings), None) => mappings,
+        (None, Some(target)) => vec![HostMapping::Tcp { target }],
+        (Some(_), Some(_)) => return Err(anyhow!("请只提交一种映射配置").into()),
+        (None, None) => return Err(anyhow!("请至少配置一条游戏映射").into()),
+    };
+    let room = RoomHost::open_mappings(
         Arc::clone(&app.identity),
         body.relay.trim().to_owned(),
-        body.target,
+        mappings,
         body.lifetime_minutes
             .map(|minutes| Duration::from_secs(u64::from(minutes) * 60)),
         RelayOptions {
@@ -333,10 +352,15 @@ async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> Web
 async fn join(State(app): State<Arc<App>>, Json(body): Json<JoinRequest>) -> WebResult {
     let mut session = app.session.lock().await;
     session.require_idle()?;
-    let room = RoomGuest::join_with(
+    let local_ports = match (body.local_ports, body.local_port) {
+        (Some(ports), None) => ports,
+        (None, port) => port.into_iter().collect(),
+        (Some(_), Some(_)) => return Err(anyhow!("请只提交一种本地端口配置").into()),
+    };
+    let room = RoomGuest::join_mappings(
         Arc::clone(&app.identity),
         &body.invite,
-        body.local_port,
+        &local_ports,
         RelayOptions {
             policy: body.policy,
             ..app.options.clone()

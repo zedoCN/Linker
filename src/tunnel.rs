@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
@@ -12,15 +11,19 @@ use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::mpsc,
     task::{AbortHandle, JoinHandle, JoinSet},
     time::{Instant, MissedTickBehavior, interval, timeout},
 };
 
 use crate::{
+    mapping::{HostMapping, LocalMapping, MappingOffer, RoomMappings},
     relay::{RelayLink, RelayPath, RelayRead, RelayWrite},
+    relay_datagram::DatagramCircuit,
     secure::SecureChannel,
+    udp_crypto::{DatagramCrypto, OVERHEAD},
+    udp_mapping::{self, Packet, Side},
 };
 
 const CHUNK: usize = 8192;
@@ -31,10 +34,21 @@ pub(crate) type Channel = SecureChannel<RelayRead, RelayWrite>;
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Message {
-    Join([u8; 16]),
+    Join {
+        credential: [u8; 16],
+        udp_seed: [u8; 32],
+    },
+    Offer {
+        mappings: Vec<MappingOffer>,
+        udp_seed: [u8; 32],
+    },
+    Prepared,
     Accepted(u32),
     Denied,
-    Open(u32),
+    Open {
+        id: u32,
+        mapping: u8,
+    },
     Data(u32, Vec<u8>),
     End(u32),
     Reset(u32),
@@ -65,12 +79,17 @@ async fn write(
 #[derive(Default)]
 pub(crate) struct Stats {
     sent: AtomicU64,
-    received: AtomicU64,
+    pub(crate) received: AtomicU64,
     rtt_us: AtomicU64,
     remote_relay_rtt_us: AtomicU64,
     remote_relay_path: AtomicU32,
     remote_received: AtomicU64,
     connections: AtomicU32,
+    udp_budget: AtomicU32,
+    pub(crate) udp_associations: AtomicU32,
+    pub(crate) udp_oversize: AtomicU64,
+    pub(crate) udp_dropped: AtomicU64,
+    udp_rejected: AtomicU64,
 }
 
 #[derive(Clone, Serialize)]
@@ -82,6 +101,11 @@ pub struct Counters {
     pub remote_relay_path: Option<RelayPath>,
     pub remote_received: Option<u64>,
     pub connections: u32,
+    pub udp_budget: Option<u32>,
+    pub udp_associations: u32,
+    pub udp_oversize: u64,
+    pub udp_dropped: u64,
+    pub udp_rejected: u64,
 }
 
 impl Stats {
@@ -98,6 +122,11 @@ impl Stats {
             },
             remote_received: self.remote_received.load(Relaxed).checked_sub(1),
             connections: self.connections.load(Relaxed),
+            udp_budget: self.udp_budget.load(Relaxed).checked_sub(1),
+            udp_associations: self.udp_associations.load(Relaxed),
+            udp_oversize: self.udp_oversize.load(Relaxed),
+            udp_dropped: self.udp_dropped.load(Relaxed),
+            udp_rejected: self.udp_rejected.load(Relaxed),
         }
     }
 }
@@ -118,11 +147,6 @@ impl Drop for Task {
     }
 }
 
-pub(crate) enum SocketSide {
-    Host(SocketAddr),
-    Guest(Arc<TcpListener>),
-}
-
 struct Pipe {
     input: mpsc::Sender<Option<Vec<u8>>>,
     abort: AbortHandle,
@@ -130,7 +154,21 @@ struct Pipe {
 
 pub(crate) async fn run(
     channel: Channel,
-    side: SocketSide,
+    mappings: RoomMappings,
+    link: Arc<RelayLink>,
+    stats: Arc<Stats>,
+    datagrams: DatagramCircuit,
+    crypto: DatagramCrypto,
+) -> Result<()> {
+    tokio::select! {
+        result = run_tcp(channel, &mappings, link, Arc::clone(&stats)) => result,
+        result = run_udp(&mappings, datagrams, crypto, stats) => result,
+    }
+}
+
+async fn run_tcp(
+    channel: Channel,
+    mappings: &RoomMappings,
     link: Arc<RelayLink>,
     stats: Arc<Stats>,
 ) -> Result<()> {
@@ -151,6 +189,24 @@ pub(crate) async fn run(
         }
     }));
     let (outbound, mut output) = mpsc::channel(32);
+    let (accepted, mut local) = mpsc::channel(16);
+    let mut listeners = JoinSet::new();
+    if let RoomMappings::Guest(mappings) = mappings {
+        for (mapping, listener) in mappings.iter().enumerate() {
+            if let LocalMapping::Tcp(listener) = listener {
+                let listener = Arc::clone(listener);
+                let accepted = accepted.clone();
+                listeners.spawn(async move {
+                    while let Ok((socket, _)) = listener.accept().await {
+                        if accepted.send((mapping as u8, socket)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        }
+    }
+    drop(accepted);
     let mut pipes = HashMap::<u32, Pipe>::new();
     let mut tasks = JoinSet::new();
     let mut next_stream = 1u32;
@@ -163,11 +219,10 @@ pub(crate) async fn run(
     loop {
         stats.connections.store(pipes.len() as u32, Relaxed);
         tokio::select! {
-            socket = accept_local(&side), if pipes.len() < MAX_STREAMS => {
-                let socket = socket?;
+            Some((mapping, socket)) = local.recv(), if pipes.len() < MAX_STREAMS => {
                 let id = next_stream;
                 next_stream = next_stream.checked_add(1).ok_or_else(|| anyhow::anyhow!("游戏流标识耗尽"))?;
-                write(&mut writer, &Message::Open(id)).await?;
+                write(&mut writer, &Message::Open { id, mapping }).await?;
                 pipes.insert(id, start_pipe(&mut tasks, id, async { Ok(socket) }, outbound.clone(), Arc::clone(&stats)));
             }
             message = network_rx.recv() => {
@@ -187,8 +242,10 @@ pub(crate) async fn run(
                             ping = None;
                         }
                     }
-                    Some(Message::Open(id)) => {
-                        let SocketSide::Host(target) = side else { bail!("房主发送了无效的打开流请求"); };
+                    Some(Message::Open { id, mapping }) => {
+                        let RoomMappings::Host(mappings) = mappings else { bail!("房主发送了无效的打开流请求"); };
+                        let Some(&HostMapping::Tcp { target }) = mappings.get(usize::from(mapping))
+                        else { bail!("TCP 映射无效"); };
                         ensure!(id > last_remote_open, "游戏流标识无效");
                         last_remote_open = id;
                         if pipes.len() == MAX_STREAMS {
@@ -270,10 +327,110 @@ async fn deliver(
     Ok(())
 }
 
-async fn accept_local(side: &SocketSide) -> std::io::Result<TcpStream> {
-    match side {
-        SocketSide::Guest(listener) => listener.accept().await.map(|(socket, _)| socket),
-        SocketSide::Host(_) => std::future::pending().await,
+async fn run_udp(
+    mappings: &RoomMappings,
+    mut datagrams: DatagramCircuit,
+    mut crypto: DatagramCrypto,
+    stats: Arc<Stats>,
+) -> Result<()> {
+    let configs: Vec<_> = match mappings {
+        RoomMappings::Host(mappings) => mappings
+            .iter()
+            .map(|mapping| match *mapping {
+                HostMapping::Tcp { .. } => None,
+                HostMapping::Udp {
+                    target,
+                    max_payload,
+                    idle_seconds,
+                } => Some((Side::Host(target), max_payload, idle_seconds)),
+            })
+            .collect(),
+        RoomMappings::Guest(mappings) => mappings
+            .iter()
+            .map(|mapping| match mapping {
+                LocalMapping::Udp(
+                    socket,
+                    MappingOffer::Udp {
+                        max_payload,
+                        idle_seconds,
+                    },
+                ) => Some((Side::Guest(Arc::clone(socket)), *max_payload, *idle_seconds)),
+                _ => None,
+            })
+            .collect(),
+    };
+    if configs.iter().all(Option::is_none) {
+        return std::future::pending().await;
+    }
+
+    let (uplink, mut outgoing) = mpsc::channel::<(u8, Packet)>(16);
+    let mut inputs = Vec::with_capacity(configs.len());
+    let mut tasks = JoinSet::new();
+    for (index, config) in configs.into_iter().enumerate() {
+        inputs.push(config.map(|(side, max_payload, idle_seconds)| {
+            let (input, inbound) = mpsc::channel(16);
+            let (outbound, mut output) = mpsc::channel::<Packet>(8);
+            let stats = Arc::clone(&stats);
+            let uplink = uplink.clone();
+            tasks.spawn(async move {
+                let forwarding = async {
+                    while let Some(packet) = output.recv().await {
+                        if uplink.try_send((index as u8, packet)).is_err() {
+                            stats.udp_dropped.fetch_add(1, Relaxed);
+                        }
+                    }
+                    Ok(())
+                };
+                tokio::select! {
+                    result = udp_mapping::run(side, usize::from(max_payload), Duration::from_secs(u64::from(idle_seconds)), inbound, outbound, Arc::clone(&stats)) => result,
+                    result = forwarding => result,
+                }
+            });
+            input
+        }));
+    }
+    drop(uplink);
+    let mut tick = interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                stats.udp_budget.store(datagrams.budget().saturating_sub(OVERHEAD) as u32 + 1, Relaxed);
+            }
+            message = outgoing.recv() => {
+                let Some((mapping, packet)) = message else { bail!("没有可用的 UDP 映射"); };
+                if packet.payload.len() + OVERHEAD > datagrams.budget() {
+                    stats.udp_oversize.fetch_add(1, Relaxed);
+                    continue;
+                }
+                let frame = crypto.seal(mapping, packet.flow, &packet.payload)?;
+                if datagrams.send(&frame) {
+                    stats.sent.fetch_add(packet.payload.len() as u64, Relaxed);
+                } else {
+                    stats.udp_dropped.fetch_add(1, Relaxed);
+                }
+            }
+            frame = datagrams.recv() => {
+                let Some(frame) = frame else { bail!("中继 UDP 通道已结束"); };
+                let Ok((mapping, flow, payload)) = crypto.open(&frame) else {
+                    stats.udp_rejected.fetch_add(1, Relaxed);
+                    continue;
+                };
+                let delivered = inputs.get(usize::from(mapping)).and_then(Option::as_ref)
+                    .is_some_and(|sender| sender.try_send(Packet { flow, payload }).is_ok());
+                if !delivered {
+                    stats.udp_dropped.fetch_add(1, Relaxed);
+                }
+            }
+            task = tasks.join_next() => {
+                if let Some(result) = task {
+                    result??;
+                }
+                if tasks.is_empty() {
+                    bail!("没有可用的 UDP 映射");
+                }
+            }
+        }
     }
 }
 

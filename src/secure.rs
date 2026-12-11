@@ -8,7 +8,7 @@ use crate::identity::{Identity, PublicIdentity};
 
 pub type RoomId = [u8; 16];
 
-const ROOM_PROTOCOL: u16 = 1;
+const ROOM_PROTOCOL: u16 = 2;
 const PROLOGUE_PREFIX: &[u8; 12] = b"linker-room\0";
 const NOISE_PROTOCOL: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
 const TAG_SIZE: usize = 16;

@@ -27,6 +27,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::{
     identity::random_bytes,
+    relay_datagram::{self, DatagramAccess, DatagramCircuit, Ticket},
     relay_mux::TcpMux,
     relay_tls::{self, ClientCredentials},
 };
@@ -35,6 +36,12 @@ pub type RouteId = [u8; 16];
 pub type RelayRead = Box<dyn AsyncRead + Unpin + Send>;
 pub type RelayWrite = Box<dyn AsyncWrite + Unpin + Send + Sync>;
 pub type Circuit = (RelayRead, RelayWrite);
+
+pub(crate) struct RoomCircuit {
+    pub(crate) read: RelayRead,
+    pub(crate) write: RelayWrite,
+    pub(crate) datagrams: DatagramCircuit,
+}
 
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
@@ -59,16 +66,22 @@ enum Request {
 #[derive(Serialize, Deserialize)]
 enum Reply {
     Registered(RouteId, [u8; 32]),
-    Incoming(RouteId),
-    Ready,
+    Incoming(RouteId, Ticket),
+    Ready(Ticket),
     Unavailable,
     Pong,
 }
 
 #[derive(Clone)]
-enum Access {
+enum Streams {
     Quic(Connection),
     Tcp(TcpMux),
+}
+
+#[derive(Clone)]
+struct Access {
+    streams: Streams,
+    datagrams: DatagramAccess,
 }
 
 pub struct RelayLink {
@@ -84,23 +97,42 @@ pub struct Registration {
 }
 
 impl Access {
+    fn quic(connection: Connection) -> Self {
+        Self {
+            datagrams: DatagramAccess::quic(connection.clone()),
+            streams: Streams::Quic(connection),
+        }
+    }
+
+    async fn tcp(mux: TcpMux, client: bool) -> Result<Self> {
+        let (read, write) = if client {
+            mux.open().await?
+        } else {
+            mux.accept().await?
+        };
+        Ok(Self {
+            datagrams: DatagramAccess::framed(read, write, client).await?,
+            streams: Streams::Tcp(mux),
+        })
+    }
+
     async fn open(&self) -> Result<Circuit> {
-        match self {
-            Self::Quic(connection) => {
+        match &self.streams {
+            Streams::Quic(connection) => {
                 let (send, recv) = connection.open_bi().await?;
                 Ok((Box::new(recv), Box::new(send)))
             }
-            Self::Tcp(mux) => mux.open().await,
+            Streams::Tcp(mux) => mux.open().await,
         }
     }
 
     async fn accept(&self) -> Result<Circuit> {
-        match self {
-            Self::Quic(connection) => {
+        match &self.streams {
+            Streams::Quic(connection) => {
                 let (send, recv) = connection.accept_bi().await?;
                 Ok((Box::new(recv), Box::new(send)))
             }
-            Self::Tcp(mux) => mux.accept().await,
+            Streams::Tcp(mux) => mux.accept().await,
         }
     }
 }
@@ -177,7 +209,7 @@ impl RelayLink {
                     .connect(address, &host)?
                     .await
                     .context("无法连接 QUIC 中继或验证证书")?;
-                (Some(endpoint), Access::Quic(connection))
+                (Some(endpoint), Access::quic(connection))
             }
             RelayPath::Tcp => {
                 let socket = TcpStream::connect(address)
@@ -192,7 +224,10 @@ impl RelayLink {
                     tls.get_ref().1.alpn_protocol() == Some(relay_tls::ALPN),
                     "TCP 中继协议版本不匹配"
                 );
-                (None, Access::Tcp(TcpMux::start(tls, yamux::Mode::Client)))
+                (
+                    None,
+                    Access::tcp(TcpMux::start(tls, yamux::Mode::Client), true).await?,
+                )
             }
         };
         Ok(Self {
@@ -229,32 +264,51 @@ impl RelayLink {
     }
 
     pub async fn join(&self, route: RouteId) -> Result<Circuit> {
+        let circuit = self.join_room(route).await?;
+        Ok((circuit.read, circuit.write))
+    }
+
+    pub(crate) async fn join_room(&self, route: RouteId) -> Result<RoomCircuit> {
         timeout(OPEN_TIMEOUT, async {
             let (mut recv, mut send) = self.access.open().await?;
             send_control(&mut send, &Request::Connect(route)).await?;
-            ensure!(
-                matches!(receive_control(&mut recv).await?, Reply::Ready),
-                "房间路由不可用"
-            );
-            Ok((recv, send))
+            let Reply::Ready(ticket) = receive_control(&mut recv).await? else {
+                bail!("房间路由不可用");
+            };
+            Ok(RoomCircuit {
+                read: recv,
+                write: send,
+                datagrams: self.access.datagrams.circuit(ticket)?,
+            })
         })
         .await
         .context("中继连接房间超时")?
     }
 
     pub async fn accept(&self, registration: &Registration) -> Result<Circuit> {
+        let circuit = self.accept_room(registration).await?;
+        Ok((circuit.read, circuit.write))
+    }
+
+    pub(crate) async fn accept_room(&self, registration: &Registration) -> Result<RoomCircuit> {
         let (mut recv, send) = self.access.accept().await?;
-        let reply = timeout(OPEN_TIMEOUT, receive_control(&mut recv)).await??;
-        ensure!(
-            matches!(reply, Reply::Incoming(route) if route == registration.id),
-            "收到未知房间线路"
-        );
-        Ok((recv, send))
+        let Reply::Incoming(route, ticket) =
+            timeout(OPEN_TIMEOUT, receive_control(&mut recv)).await??
+        else {
+            bail!("收到未知房间线路");
+        };
+        ensure!(route == registration.id, "收到未知房间线路");
+        Ok(RoomCircuit {
+            read: recv,
+            write: send,
+            datagrams: self.access.datagrams.circuit(ticket)?,
+        })
     }
 
     pub async fn probe(&self) -> Result<()> {
         let start = Instant::now();
         let result = timeout(PROBE_TIMEOUT, async {
+            ensure!(self.access.datagrams.healthy(), "UDP 接入通道已结束");
             let (mut recv, mut send) = self.access.open().await?;
             send_control(&mut send, &Request::Ping).await?;
             ensure!(
@@ -275,9 +329,9 @@ impl RelayLink {
     }
 
     pub fn path(&self) -> RelayPath {
-        match self.access {
-            Access::Quic(_) => RelayPath::Quic,
-            Access::Tcp(_) => RelayPath::Tcp,
+        match self.access.streams {
+            Streams::Quic(_) => RelayPath::Quic,
+            Streams::Tcp(_) => RelayPath::Tcp,
         }
     }
 
@@ -311,7 +365,9 @@ fn transport_config(keep_alive: bool) -> TransportConfig {
     config
         .max_concurrent_uni_streams(0u8.into())
         .max_concurrent_bidi_streams(32u8.into())
-        .stream_receive_window(65_536u32.into());
+        .stream_receive_window(65_536u32.into())
+        .datagram_receive_buffer_size(Some(64 * 1024))
+        .datagram_send_buffer_size(64 * 1024);
     if keep_alive {
         config.keep_alive_interval(Some(Duration::from_secs(10)));
     }
@@ -417,7 +473,7 @@ async fn accept_tcp(tcp: Option<&(TcpListener, TlsAcceptor)>) -> Option<Incoming
 impl Incoming {
     async fn handshake(self) -> Result<Access> {
         match self {
-            Self::Quic(quic) => Ok(Access::Quic((*quic).await?)),
+            Self::Quic(quic) => Ok(Access::quic((*quic).await?)),
             Self::Tcp(socket, acceptor) => {
                 socket.set_nodelay(true)?;
                 let tls = acceptor.accept(socket).await?;
@@ -425,7 +481,7 @@ impl Incoming {
                     tls.get_ref().1.alpn_protocol() == Some(relay_tls::ALPN),
                     "TCP 中继协议版本不匹配"
                 );
-                Ok(Access::Tcp(TcpMux::start(tls, yamux::Mode::Server)))
+                Access::tcp(TcpMux::start(tls, yamux::Mode::Server), false).await
             }
         }
     }
@@ -483,18 +539,29 @@ async fn handle_stream(
                 send.shutdown().await?;
                 return Ok(());
             };
+            let ticket = Ticket {
+                id: random_bytes()?,
+                budget: target.datagrams.budget().min(access.datagrams.budget()) as u16,
+            };
+            let source_packets = access.datagrams.circuit(ticket)?;
+            let target_packets = target.datagrams.circuit(ticket)?;
             let Ok(Ok((target_recv, mut target_send))) = timeout(OPEN_TIMEOUT, target.open()).await
             else {
                 send_control(&mut send, &Reply::Unavailable).await?;
                 send.shutdown().await?;
                 return Ok(());
             };
-            send_control(&mut target_send, &Reply::Incoming(route)).await?;
-            send_control(&mut send, &Reply::Ready).await?;
-            tokio::try_join!(
-                forward(recv, target_send, bandwidth),
-                forward(target_recv, send, bandwidth)
-            )?;
+            send_control(&mut target_send, &Reply::Incoming(route, ticket)).await?;
+            send_control(&mut send, &Reply::Ready(ticket)).await?;
+            tokio::select! {
+                result = async {
+                    tokio::try_join!(
+                        forward(recv, target_send, bandwidth),
+                        forward(target_recv, send, bandwidth)
+                    ).map(|_| ())
+                } => result?,
+                result = relay_datagram::forward(source_packets, target_packets, bandwidth) => result?,
+            }
         }
         Request::Ping => {
             send_control(&mut send, &Reply::Pong).await?;
