@@ -36,7 +36,11 @@ pub(crate) enum Message {
     Data(u32, Vec<u8>),
     End(u32),
     Reset(u32),
-    Ping { id: u64, relay_rtt_us: u64 },
+    Ping {
+        id: u64,
+        relay_rtt_us: u64,
+        received: u64,
+    },
     Pong(u64),
 }
 
@@ -61,15 +65,17 @@ pub(crate) struct Stats {
     received: AtomicU64,
     rtt_us: AtomicU64,
     remote_relay_rtt_us: AtomicU64,
+    remote_received: AtomicU64,
     connections: AtomicU32,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Counters {
     pub sent: u64,
     pub received: u64,
     pub rtt_ms: Option<f64>,
     pub remote_relay_rtt_ms: Option<f64>,
+    pub remote_received: Option<u64>,
     pub connections: u32,
 }
 
@@ -80,6 +86,7 @@ impl Stats {
             received: self.received.load(Relaxed),
             rtt_ms: millis(self.rtt_us.load(Relaxed)),
             remote_relay_rtt_ms: millis(self.remote_relay_rtt_us.load(Relaxed)),
+            remote_received: self.remote_received.load(Relaxed).checked_sub(1),
             connections: self.connections.load(Relaxed),
         }
     }
@@ -155,8 +162,9 @@ pub(crate) async fn run(
             }
             message = network_rx.recv() => {
                 match message {
-                    Some(Message::Ping { id, relay_rtt_us }) => {
+                    Some(Message::Ping { id, relay_rtt_us, received }) => {
                         stats.remote_relay_rtt_us.store(relay_rtt_us, Relaxed);
+                        stats.remote_received.store(received.saturating_add(1), Relaxed);
                         write(&mut writer, &Message::Pong(id)).await?;
                     }
                     Some(Message::Pong(id)) => {
@@ -216,9 +224,11 @@ pub(crate) async fn run(
                         continue;
                     }
                     stats.rtt_us.store(0, Relaxed);
+                    stats.remote_received.store(0, Relaxed);
+                    stats.remote_relay_rtt_us.store(0, Relaxed);
                 }
                 write(&mut writer, &Message::Ping {
-                    id: next_ping, relay_rtt_us: micros(link.rtt())
+                    id: next_ping, relay_rtt_us: micros(link.rtt()), received: stats.received.load(Relaxed)
                 }).await?;
                 ping = Some((next_ping, Instant::now()));
                 next_ping = next_ping.wrapping_add(1);

@@ -1,26 +1,57 @@
-use std::ffi::OsStr;
-use std::net::Ipv4Addr;
+mod web;
 
-use axum::{Router, response::Html, routing::get};
+use std::{net::Ipv4Addr, path::PathBuf, sync::Arc};
+
+use anyhow::{Context, Result, bail};
+use directories::ProjectDirs;
+use linker::{identity::Identity, relay::certificates};
 use tokio::net::TcpListener;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut args = std::env::args_os().skip(1);
-    let option = args.next();
-    let open_browser = match (option.as_deref(), args.next()) {
-        (None, None) => true,
-        (Some(option), None) if option == OsStr::new("--no-open") => false,
-        (Some(option), None) if option == OsStr::new("--help") => {
-            println!("用法\n  linker [--no-open]\n\n--no-open  仅在终端显示本地界面地址");
-            return Ok(());
-        }
-        _ => return Err("用法：linker [--no-open]".into()),
-    };
+const USAGE: &str =
+    "linker [--no-open] [--relay 主机:端口] [--relay-ca 证书.pem] [--identity 文件]";
 
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let mut open_browser = true;
+    let mut relay = String::new();
+    let mut extra_ca = None;
+    let mut identity = None;
+    let mut args = std::env::args_os().skip(1);
+    while let Some(option) = args.next() {
+        match option.to_str() {
+            Some("--help") => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            Some("--no-open") => open_browser = false,
+            Some("--relay") => {
+                relay = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .context(USAGE)?
+            }
+            Some("--relay-ca") => extra_ca = Some(PathBuf::from(args.next().context(USAGE)?)),
+            Some("--identity") => identity = Some(PathBuf::from(args.next().context(USAGE)?)),
+            _ => bail!("{USAGE}"),
+        }
+    }
+    let identity_path = match identity {
+        Some(path) => path,
+        None => ProjectDirs::from("top", "zedoCN", "Linker")
+            .context("无法确定用户配置目录，请用 --identity 指定")?
+            .config_dir()
+            .join("device.key"),
+    };
+    let identity = Arc::new(Identity::load_or_create(&identity_path)?);
+    let trust = extra_ca
+        .as_deref()
+        .map(certificates)
+        .transpose()?
+        .unwrap_or_default();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let url = format!("http://{}/", listener.local_addr()?);
-    let app = Router::new().route("/", get(|| async { Html(include_str!("index.html")) }));
+    let authority = listener.local_addr()?.to_string();
+    let app = web::router(authority.clone(), relay, identity, trust)?;
+    let url = format!("http://{authority}/");
 
     println!("{url}");
     if open_browser && let Err(error) = open::that_detached(&url) {

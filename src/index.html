@@ -1,14 +1,86 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Linker</title>
-  </head>
-  <body>
-    <main>
-      <h1>Linker</h1>
-      <p>本地界面已启动。联机功能尚未接入。</p>
-    </main>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Linker</title>
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <strong class="brand">Linker</strong>
+      <span id="status" class="connection"><i></i><span>正在读取状态</span></span>
+    </div>
+  </header>
+  <main>
+    <section id="setup" class="setup">
+      <h1>一起联机</h1>
+      <div class="tabs" aria-label="联机方式">
+        <button id="show-host" type="button" aria-pressed="true">开房</button>
+        <button id="show-guest" type="button" aria-pressed="false">加入</button>
+      </div>
+      <form id="host-form">
+        <label>中继地址<input name="relay" required placeholder="relay.example.com:7443" autocomplete="off"></label>
+        <label>本机游戏地址<input name="target" required value="127.0.0.1:25565" autocomplete="off"></label>
+        <details>
+          <summary>邀请设置</summary>
+          <label>有效期（分钟）<input name="lifetime" type="number" min="1" max="525600" placeholder="留空则在本房间存续时有效"></label>
+        </details>
+        <button class="primary" type="submit">创建房间</button>
+      </form>
+      <form id="guest-form" hidden>
+        <label>邀请码<textarea name="invite" required rows="3" placeholder="粘贴房主发来的邀请码" spellcheck="false"></textarea></label>
+        <details>
+          <summary>本地端口设置</summary>
+          <label>监听端口<input name="port" type="number" min="0" max="65535" placeholder="自动分配"></label>
+        </details>
+        <button class="primary" type="submit">加入房间</button>
+      </form>
+    </section>
+    <p id="message" class="message" aria-live="polite" hidden></p>
+    <section id="room" hidden>
+      <div class="room-heading">
+        <h1 id="room-title">联机房间</h1>
+        <button id="leave" type="button">离开房间</button>
+      </div>
+      <div id="guest-link" class="action-row" hidden>
+        <label>填入游戏的地址<input id="game-address" readonly></label>
+        <button id="copy-address" class="primary" type="button">复制地址</button>
+      </div>
+      <div id="host-link" class="action-row" hidden>
+        <label>房间邀请<input id="invite-code" readonly placeholder="点击复制邀请"></label>
+        <button id="copy-invite" class="primary" type="button">复制邀请</button>
+      </div>
+      <div class="monitor">
+        <div class="monitor-heading">
+          <h2>实时流量</h2>
+          <label class="scope">查看<select id="scope"></select></label>
+        </div>
+        <div class="metrics">
+          <div><span>上行</span><strong id="up-rate">—</strong></div>
+          <div><span>下行</span><strong id="down-rate">—</strong></div>
+          <div><span>端到端 RTT</span><strong id="rtt">—</strong></div>
+        </div>
+        <canvas id="chart" height="176" role="img" aria-label="最近 15 分钟的上行和下行曲线"></canvas>
+        <div class="chart-note"><span><b class="up-dot"></b> 上行 &nbsp; <b class="down-dot"></b> 下行</span><span id="scale">最近 15 分钟</span></div>
+      </div>
+      <details class="diagnostics">
+        <summary>成员与线路诊断</summary>
+        <p>本机到中继 RTT <strong id="relay-rtt">—</strong></p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th scope="col">成员</th><th scope="col">状态</th><th scope="col">端到端 RTT</th><th scope="col">对端到中继 RTT</th><th scope="col">游戏连接</th><th scope="col">操作</th></tr></thead>
+            <tbody id="members"></tbody>
+          </table>
+        </div>
+        <div id="invite-controls" class="button-row" hidden>
+          <button id="rotate" type="button">轮换邀请</button>
+          <button id="disable" type="button">作废邀请</button>
+        </div>
+      </details>
+    </section>
+  </main>
+</body>
 </html>

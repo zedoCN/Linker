@@ -71,7 +71,7 @@ pub struct RoomGuest {
     task: Task,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct MemberSnapshot {
     pub id: u32,
     pub online: bool,
