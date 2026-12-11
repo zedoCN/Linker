@@ -9,12 +9,13 @@ use linker::{
 };
 use tokio::net::TcpListener;
 
-const USAGE: &str = "linker [--no-open] [--relay 主机:端口] [--relay-ca 证书.pem] [--identity 文件] [--client-cert 证书.pem --client-key 私钥.pem]";
+const USAGE: &str = "linker [--no-open] [--tcp-links 1..4] [--relay 主机:端口] [--relay-ca 证书.pem] [--identity 文件] [--client-cert 证书.pem --client-key 私钥.pem]";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let mut open_browser = true;
     let mut relay = String::new();
+    let mut tcp_links = None;
     let mut extra_ca = None;
     let mut identity = None;
     let mut client_cert = None;
@@ -27,6 +28,16 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             Some("--no-open") => open_browser = false,
+            Some("--tcp-links") => {
+                let count = args
+                    .next()
+                    .and_then(|v| v.to_str()?.parse::<u8>().ok())
+                    .context(USAGE)?;
+                if !(1..=4).contains(&count) {
+                    bail!("TCP 连接数须为 1 到 4");
+                }
+                tcp_links = Some(count);
+            }
             Some("--relay") => {
                 relay = args
                     .next()
@@ -67,6 +78,7 @@ async fn main() -> Result<()> {
         RelayOptions {
             trust,
             credentials,
+            tcp_links,
             ..RelayOptions::default()
         },
     )?;

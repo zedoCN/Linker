@@ -124,12 +124,14 @@ async fn exercise_room() -> Result<()> {
     host.revoke(guest_a.snapshot().id)?;
     assert!(matches!(socket_a.read(&mut response).await, Ok(0) | Err(_)));
     tokio::time::timeout(Duration::from_secs(2), async {
-        while guest_a.snapshot().online {
+        // Transport loss precedes the host’s authenticated rejection of rejoin.
+        while guest_a.snapshot().online
+            || guest_a.link_snapshot().reason != Some("房主拒绝了重新接入")
+        {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await?;
-    assert_eq!(guest_a.link_snapshot().reason, Some("房主拒绝了重新接入"));
     assert!(
         RoomGuest::join(Arc::new(Identity::generate()?), &invite, &trust, 0)
             .await
@@ -224,6 +226,63 @@ async fn relay_keeps_the_sustained_limit_after_the_initial_burst() -> Result<()>
         endpoint.close(0u8.into(), b"test done");
         runner.await?;
         Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn bonded_tls_counts_physical_slots_and_releases_them_as_a_group() -> Result<()> {
+    use linker::relay::{RelayPath, quic_endpoint, serve_mixed, tls_server};
+    use tokio::{
+        net::TcpListener,
+        time::{sleep, timeout},
+    };
+
+    timeout(Duration::from_secs(10), async {
+        let CertifiedKey { cert, signing_key } =
+            generate_simple_self_signed(vec!["127.0.0.1".into()])?;
+        let fixture = tempfile::tempdir()?;
+        let cert_path = fixture.path().join("relay.pem");
+        let key_path = fixture.path().join("relay.key");
+        fs::write(&cert_path, cert.pem())?;
+        fs::write(&key_path, signing_key.serialize_pem())?;
+        let tls = tls_server(&cert_path, &key_path, &[])?;
+        let endpoint = quic_endpoint("127.0.0.1:0".parse()?, tls.clone())?;
+        let address = endpoint.local_addr()?;
+        let tcp = TcpListener::bind(address).await?;
+        let runner = tokio::spawn(serve_mixed(
+            endpoint.clone(),
+            tcp,
+            tls,
+            RelayLimits {
+                connections: 3,
+                ..Default::default()
+            },
+        ));
+        let trust = [cert.der().clone()];
+        let address = address.to_string();
+        let connect =
+            |count| RelayLink::connect_with_links(&address, &trust, None, RelayPath::Tcp, count);
+        assert!(connect(0).await.is_err());
+        assert!(connect(5).await.is_err());
+        let group = connect(2).await?;
+        let single = connect(1).await?;
+        assert_eq!(group.tcp_links(), Some(2));
+        group.probe().await?;
+        single.probe().await?;
+        assert!(connect(1).await.is_err());
+        drop(group);
+        let replacement = loop {
+            sleep(Duration::from_millis(20)).await;
+            if let Ok(new) = connect(2).await {
+                break new;
+            }
+        };
+        replacement.probe().await?;
+        single.probe().await?;
+        endpoint.close(0u8.into(), b"test done");
+        runner.await?;
+        Ok::<_, anyhow::Error>(())
     })
     .await?
 }

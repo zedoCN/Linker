@@ -47,6 +47,7 @@ pub struct RelayOptions {
     pub trust: Vec<CertificateDer<'static>>,
     pub credentials: Option<Arc<ClientCredentials>>,
     pub policy: RelayPolicy,
+    pub tcp_links: Option<u8>,
 }
 
 #[derive(Clone, Serialize)]
@@ -57,6 +58,7 @@ pub struct LinkSnapshot {
     pub policy: RelayPolicy,
     pub wire: Option<WireCounters>,
     pub wire_epoch: Option<u64>,
+    pub tcp_links: Option<u8>,
 }
 
 type ActiveLink = (Option<Arc<RelayLink>>, Option<&'static str>);
@@ -76,16 +78,18 @@ fn link_snapshot(state: &LinkState, policy: RelayPolicy) -> LinkSnapshot {
         policy,
         wire: state.0.as_ref().map(|link| link.wire_counters()),
         wire_epoch: state.0.as_ref().map(|link| link.wire_epoch()),
+        tcp_links: state.0.as_ref().and_then(|link| link.tcp_links()),
     }
 }
 
 async fn dial(address: &str, options: &RelayOptions, path: RelayPath) -> Result<Arc<RelayLink>> {
     Ok(Arc::new(
-        RelayLink::connect_on(
+        RelayLink::connect_with_links(
             address,
             &options.trust,
             options.credentials.as_deref(),
             path,
+            options.tcp_links.unwrap_or(1),
         )
         .await?,
     ))

@@ -1,3 +1,4 @@
+mod lanes;
 mod schedule;
 pub(crate) use schedule::Budget;
 pub(crate) use schedule::Policy;
@@ -17,24 +18,24 @@ use anyhow::{Context, Result, bail, ensure};
 use axum::http::uri::Authority;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, ServerConfig, TransportConfig};
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::CertificateDer;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, TcpStream, lookup_host},
-    sync::Semaphore,
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinSet,
     time::{Instant, sleep, timeout},
 };
-use tokio_rustls::{TlsAcceptor, TlsConnector};
+use tokio_rustls::TlsAcceptor;
 
 use crate::{
     identity::random_bytes,
     relay_datagram::{self, DatagramAccess, DatagramCircuit, Ticket},
     relay_mux::TcpMux,
     relay_tls::{self, ClientCredentials},
-    wire::{MeteredTcp, TcpCounters},
+    wire::TcpCounters,
 };
 
 pub use crate::wire::WireCounters;
@@ -102,7 +103,7 @@ pub struct RelayLink {
 
 enum WireSource {
     Quic(Connection),
-    Tcp(Arc<TcpCounters>),
+    Tcp(Vec<Arc<TcpCounters>>),
 }
 
 pub struct Registration {
@@ -170,6 +171,17 @@ impl RelayLink {
         identity: Option<&ClientCredentials>,
         path: RelayPath,
     ) -> Result<Self> {
+        Self::connect_with_links(address, extra_ca, identity, path, 1).await
+    }
+
+    pub async fn connect_with_links(
+        address: &str,
+        extra_ca: &[CertificateDer<'static>],
+        identity: Option<&ClientCredentials>,
+        path: RelayPath,
+        tcp_links: u8,
+    ) -> Result<Self> {
+        ensure!((1..=4).contains(&tcp_links), "TCP 连接数须为 1 到 4");
         let authority = address
             .parse::<Authority>()
             .context("中继需要主机名和端口")?;
@@ -188,8 +200,9 @@ impl RelayLink {
             for address in addresses.take(8) {
                 let host = host.clone();
                 let tls = tls.clone();
-                attempts
-                    .spawn(async move { Self::connect_address(address, host, tls, path).await });
+                attempts.spawn(async move {
+                    Self::connect_address(address, host, tls, path, tcp_links).await
+                });
             }
             let mut last_failure = None;
             while let Some(result) = attempts.join_next().await {
@@ -209,6 +222,7 @@ impl RelayLink {
         host: String,
         tls: rustls::ClientConfig,
         path: RelayPath,
+        tcp_links: u8,
     ) -> Result<Self> {
         let (_endpoint, access, wire) = match path {
             RelayPath::Quic => {
@@ -231,22 +245,11 @@ impl RelayLink {
                 )
             }
             RelayPath::Tcp => {
-                let socket = TcpStream::connect(address)
-                    .await
-                    .context("无法连接 TCP 中继")?;
-                socket.set_nodelay(true)?;
-                let (socket, counters) = MeteredTcp::new(socket);
-                let tls = TlsConnector::from(Arc::new(tls))
-                    .connect(ServerName::try_from(host)?, socket)
-                    .await
-                    .context("TCP 中继 TLS 握手失败")?;
-                ensure!(
-                    tls.get_ref().1.alpn_protocol() == Some(relay_tls::ALPN),
-                    "TCP 中继协议版本不匹配"
-                );
+                let (mux, counters) =
+                    lanes::connect(address, host, Arc::new(tls), tcp_links).await?;
                 (
                     None,
-                    Access::tcp(TcpMux::start(tls, yamux::Mode::Client), true).await?,
+                    Access::tcp(mux, true).await?,
                     WireSource::Tcp(counters),
                 )
             }
@@ -371,10 +374,26 @@ impl RelayLink {
                 WireCounters {
                     sent: stats.udp_tx.bytes,
                     received: stats.udp_rx.bytes,
+                    sent_packets: Some(stats.path.sent_packets),
                     lost_packets: Some(stats.path.lost_packets),
                 }
             }
-            WireSource::Tcp(counters) => counters.snapshot(),
+            WireSource::Tcp(counters) => {
+                let mut total = counters[0].snapshot();
+                for counter in &counters[1..] {
+                    let lane = counter.snapshot();
+                    total.sent += lane.sent;
+                    total.received += lane.received;
+                }
+                total
+            }
+        }
+    }
+
+    pub fn tcp_links(&self) -> Option<u8> {
+        match &self.wire {
+            WireSource::Tcp(counters) => Some(counters.len() as u8),
+            WireSource::Quic(_) => None,
         }
     }
 
@@ -473,6 +492,7 @@ async fn run_server(
     limits: RelayLimits,
 ) {
     let routes = Routes::default();
+    let groups = lanes::Groups::default();
     let slots = Arc::new(Semaphore::new(limits.connections.clamp(1, 1024)));
     let mut tasks = JoinSet::new();
     loop {
@@ -491,14 +511,16 @@ async fn run_server(
             continue;
         };
         let routes = Arc::clone(&routes);
+        let groups = groups.clone();
         let bandwidth = Policy {
             rate: limits.bytes_per_second_per_direction.max(1),
             priority: limits.udp_priority.min(90),
             max_age: limits.udp_max_age,
         };
         tasks.spawn(async move {
-            let _permit = permit;
-            if let Ok(Ok(access)) = timeout(OPEN_TIMEOUT, incoming.handshake()).await {
+            if let Ok(Ok(Some((access, _slots)))) =
+                timeout(OPEN_TIMEOUT, incoming.handshake(&groups, permit)).await
+            {
                 handle_connection(access, routes, bandwidth).await;
             }
         });
@@ -522,9 +544,13 @@ async fn accept_tcp(tcp: Option<&(TcpListener, TlsAcceptor)>) -> Option<Incoming
 }
 
 impl Incoming {
-    async fn handshake(self) -> Result<Access> {
+    async fn handshake(
+        self,
+        groups: &lanes::Groups,
+        slot: OwnedSemaphorePermit,
+    ) -> Result<Option<(Access, Vec<OwnedSemaphorePermit>)>> {
         match self {
-            Self::Quic(quic) => Ok(Access::quic((*quic).await?)),
+            Self::Quic(quic) => Ok(Some((Access::quic((*quic).await?), vec![slot]))),
             Self::Tcp(socket, acceptor) => {
                 socket.set_nodelay(true)?;
                 let tls = acceptor.accept(socket).await?;
@@ -532,7 +558,10 @@ impl Incoming {
                     tls.get_ref().1.alpn_protocol() == Some(relay_tls::ALPN),
                     "TCP 中继协议版本不匹配"
                 );
-                Access::tcp(TcpMux::start(tls, yamux::Mode::Server), false).await
+                let Some((mux, slots)) = groups.accept(tls, slot).await? else {
+                    return Ok(None);
+                };
+                Ok(Some((Access::tcp(mux, false).await?, slots)))
             }
         }
     }

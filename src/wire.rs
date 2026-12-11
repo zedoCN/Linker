@@ -19,6 +19,7 @@ use tokio::{
 pub struct WireCounters {
     pub sent: u64,
     pub received: u64,
+    pub sent_packets: Option<u64>,
     pub lost_packets: Option<u64>,
 }
 
@@ -33,6 +34,7 @@ impl TcpCounters {
         WireCounters {
             sent: self.sent.load(Relaxed),
             received: self.received.load(Relaxed),
+            sent_packets: None,
             lost_packets: None,
         }
     }

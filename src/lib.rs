@@ -7,6 +7,7 @@ mod relay_mux;
 pub mod relay_tls;
 pub mod room;
 pub mod secure;
+mod stripe;
 mod tunnel;
 mod udp_crypto;
 mod udp_mapping;

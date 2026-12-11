@@ -14,7 +14,7 @@ use rustls::{
     version::TLS13,
 };
 
-pub(crate) const ALPN: &[u8] = b"linker-relay/4";
+pub(crate) const ALPN: &[u8] = b"linker-relay/5";
 // RFC 8410 encodes id-Ed25519 without parameters, followed by a 32-byte public key.
 const ED25519_SPKI_PREFIX: &[u8] = &[
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,

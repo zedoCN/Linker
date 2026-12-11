@@ -100,7 +100,8 @@ def checked_link(client, side, expected):
         or len(room["members"]) != 1 or not room["members"][0]["online"]
     ):
         raise RuntimeError(f"{side} did not keep one online member on {expected}")
-    return room["link"]["wire_epoch"], room["members"][0]["id"]
+    member = room["members"][0]
+    return room["link"]["wire_epoch"], member["id"], member["counters"]["circuit_tag"]
 
 
 def tcp_block(stream_id, sequence):
@@ -294,8 +295,83 @@ async def measure(args, room, echo):
     return results
 
 
+class LaneLimit(asyncio.DatagramProtocol):
+    """Loopback only. Pass A's QUIC to the relay and pace B's TLS sockets individually."""
+
+    def __init__(self, relay, kib):
+        self.relay = endpoint(relay)
+        self.rate = kib * 1024
+        self.host = None
+        self.lanes = []
+        self.tasks = set()
+
+    async def start(self):
+        self.server = await asyncio.start_server(self.bridge, LOOPBACK, 0)
+        address = self.server.sockets[0].getsockname()
+        try:
+            self.udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(
+                lambda: self, local_addr=address,
+            )
+        except BaseException:
+            self.server.close()
+            raise
+        return "%s:%d" % address
+
+    def datagram_received(self, packet, peer):
+        if peer == self.relay:
+            if self.host:
+                self.udp.sendto(packet, self.host)
+        elif self.host is None or self.host == peer:
+            self.host = peer
+            self.udp.sendto(packet, self.relay)
+
+    async def pump(self, reader, writer, counts, index):
+        clock = asyncio.get_running_loop().time
+        due = clock()
+        while data := await reader.read(4096):
+            # At most 1 ms of idle credit. No shared bucket between lanes or directions.
+            due = max(clock() - 0.001, due) + len(data) / self.rate
+            await asyncio.sleep(max(0, due - clock()))
+            writer.write(data)
+            await writer.drain()
+            counts[index] += len(data)
+        writer.write_eof()
+
+    async def bridge(self, incoming, client):
+        task = asyncio.current_task()
+        self.tasks.add(task)
+        counts = [0, 0]
+        self.lanes.append(counts)
+        upstream = None
+        jobs = []
+        try:
+            outgoing, upstream = await asyncio.open_connection(*self.relay)
+            jobs = [asyncio.create_task(self.pump(incoming, upstream, counts, 0)),
+                    asyncio.create_task(self.pump(outgoing, client, counts, 1))]
+            await asyncio.gather(*jobs)
+        except ConnectionError:
+            pass
+        finally:
+            for job in jobs:
+                job.cancel()
+            client.close()
+            if upstream:
+                upstream.close()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            self.tasks.discard(task)
+
+    async def close(self):
+        self.server.close()
+        self.udp.close()
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+        await self.server.wait_closed()
+
+
 async def run_path(args, path):
     processes = []
+    limiter = None
     with tempfile.TemporaryDirectory(prefix="linker-load-") as temporary:
         directory = Path(temporary)
         cert, key = create_certificate(directory)
@@ -310,6 +386,9 @@ async def run_path(args, path):
                 if args.udp_priority is not None:
                     relay_command.extend(["--udp-priority", str(args.udp_priority)])
                 relay = await start_process(processes, relay_command)
+                if args.lane_kib:
+                    limiter = LaneLimit(relay, args.lane_kib)
+                    relay = await limiter.start()
                 client_command = [args.bin_dir / "linker", "--no-open", "--relay", relay,
                                   "--relay-ca", cert, "--identity"]
                 host_url = await start_process(processes, [*client_command, directory / "host.key"])
@@ -340,9 +419,16 @@ async def run_path(args, path):
                         asyncio.to_thread(checked_link, guest, "guest", guest_path),
                     )
                 before = await snapshot()
-                if before[0][1] != before[1][1]:
+                if before[0][1:] != before[1][1:] or not before[0][2]:
                     raise RuntimeError("the two clients did not report the same room member")
                 results = await measure(args, joined["room"], echo)
+                if limiter:
+                    if len(limiter.lanes) != (args.tcp_links or 1) or not all(
+                        min(lane) > 0 for lane in limiter.lanes
+                    ):
+                        raise RuntimeError("unexpected number of active TCP/TLS sockets")
+                    results["lane_limit_KiBps"] = args.lane_kib
+                    results["lane_bytes_including_setup_and_drain"] = limiter.lanes
                 if before != await snapshot():
                     raise RuntimeError("the room member or relay connection changed during measurement")
                 return {
@@ -364,6 +450,8 @@ async def run_path(args, path):
                     except ProcessLookupError:
                         pass
             await asyncio.gather(*(process.wait() for process in processes))
+            if limiter and hasattr(limiter, "udp"):
+                await limiter.close()
 
 
 async def run(args):
@@ -385,9 +473,13 @@ def main():
     parser.add_argument("--size", type=int, default=900, help="UDP payload bytes including the probe header")
     parser.add_argument("--tcp-links", type=int, choices=range(1, 5),
                         help="guest TCP/TLS connections for the mixed path")
+    parser.add_argument("--lane-kib", type=int, default=0,
+                        help="pace each physical TLS socket per direction in KiB/s (mixed only)")
     parser.add_argument("--udp-priority", type=int, help="relay UDP priority percentage")
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
+    if args.lane_kib and (args.path != "mixed" or not 32 <= args.lane_kib <= 65536):
+        parser.error("--lane-kib requires --path mixed and 32 to 65536 KiB/s")
     if not (
         1 <= args.limit_kib <= 4194303 and 1 <= args.seconds <= 30
         and 0 <= args.warmup_seconds <= 10 and 1 <= args.streams <= 8
