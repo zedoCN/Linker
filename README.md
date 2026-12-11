@@ -98,6 +98,8 @@ cargo test --locked --test udp
 
 ## 性能与压缩
 
+构建发布版后可用 `python3 examples/shared-load.py` 同时压测同一通道内的 TCP 和 UDP，输出每方向吞吐、p95 及 50、100、200 ms 限时回显率。逐连接限速、单侧弱网和上行调度的对照见[共享带宽压测](docs/shared-performance.md)。
+
 开房时可逐条调整 TCP 块尺寸、UDP 报文上限，并选用 LZ4 或保持默认关闭。线路视图显示本机到中继的收发，成员诊断显示各映射的有效载荷、编码后字节和编解码耗时。
 
 ```sh

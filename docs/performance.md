@@ -16,6 +16,8 @@ cargo run --release --locked --example perf-probe -- \
 
 [边界负载与体验检查](edge-performance.md)记录 TCP 饱和时并发 UDP、单侧丢包、队列尺寸对照及浏览器走查。
 
+[共享带宽、单侧回退与多连接压测](shared-performance.md)比较应用层限时回显率、TCP 与 UDP 争用同一份带宽，以及接入段逐连接限速。
+
 ## 阶段 4 本地记录
 
 Apple M3 Pro，macOS，Rust 1.93.1，发布构建。每方向中继限额 1024 KiB/s，三个并发游戏连接。16 组矩阵覆盖双 QUIC 与混合线路、1/8 KiB 块、压缩开关与两类输入，全部通过回显校验。两秒样本中，1 KiB 对满载 RTT 的改善随接入方式变化。高熵负载没有编码成压缩块。重复载荷上的压缩收益是这组合成输入的实测值，真实游戏需要另行采样。
