@@ -30,7 +30,10 @@ use crate::{
     relay_datagram::{self, DatagramAccess, DatagramCircuit, Ticket},
     relay_mux::TcpMux,
     relay_tls::{self, ClientCredentials},
+    wire::{MeteredTcp, TcpCounters},
 };
+
+pub use crate::wire::WireCounters;
 
 pub type RouteId = [u8; 16];
 pub type RelayRead = Box<dyn AsyncRead + Unpin + Send>;
@@ -47,6 +50,7 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
 const ROUTE_GRACE: Duration = Duration::from_secs(30);
 const MAX_CONTROL: usize = 512;
+static NEXT_WIRE_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -88,6 +92,13 @@ pub struct RelayLink {
     _endpoint: Option<Endpoint>,
     access: Access,
     rtt_us: AtomicU64,
+    wire: WireSource,
+    wire_epoch: u64,
+}
+
+enum WireSource {
+    Quic(Connection),
+    Tcp(Arc<TcpCounters>),
 }
 
 pub struct Registration {
@@ -195,7 +206,7 @@ impl RelayLink {
         tls: rustls::ClientConfig,
         path: RelayPath,
     ) -> Result<Self> {
-        let (_endpoint, access) = match path {
+        let (_endpoint, access, wire) = match path {
             RelayPath::Quic => {
                 let bind = match address {
                     SocketAddr::V4(_) => SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
@@ -209,13 +220,18 @@ impl RelayLink {
                     .connect(address, &host)?
                     .await
                     .context("无法连接 QUIC 中继或验证证书")?;
-                (Some(endpoint), Access::quic(connection))
+                (
+                    Some(endpoint),
+                    Access::quic(connection.clone()),
+                    WireSource::Quic(connection),
+                )
             }
             RelayPath::Tcp => {
                 let socket = TcpStream::connect(address)
                     .await
                     .context("无法连接 TCP 中继")?;
                 socket.set_nodelay(true)?;
+                let (socket, counters) = MeteredTcp::new(socket);
                 let tls = TlsConnector::from(Arc::new(tls))
                     .connect(ServerName::try_from(host)?, socket)
                     .await
@@ -227,6 +243,7 @@ impl RelayLink {
                 (
                     None,
                     Access::tcp(TcpMux::start(tls, yamux::Mode::Client), true).await?,
+                    WireSource::Tcp(counters),
                 )
             }
         };
@@ -234,6 +251,8 @@ impl RelayLink {
             _endpoint,
             access,
             rtt_us: AtomicU64::new(0),
+            wire,
+            wire_epoch: NEXT_WIRE_EPOCH.fetch_add(1, Relaxed),
         })
     }
 
@@ -337,6 +356,26 @@ impl RelayLink {
 
     pub fn rtt(&self) -> Duration {
         Duration::from_micros(self.rtt_us.load(Relaxed))
+    }
+
+    /// Counts QUIC datagram payloads or TCP socket bytes below TLS. IP and TCP headers
+    /// are excluded, and TCP retransmissions and packet losses are not visible here.
+    pub fn wire_counters(&self) -> WireCounters {
+        match &self.wire {
+            WireSource::Quic(connection) => {
+                let stats = connection.stats();
+                WireCounters {
+                    sent: stats.udp_tx.bytes,
+                    received: stats.udp_rx.bytes,
+                    lost_packets: Some(stats.path.lost_packets),
+                }
+            }
+            WireSource::Tcp(counters) => counters.snapshot(),
+        }
+    }
+
+    pub fn wire_epoch(&self) -> u64 {
+        self.wire_epoch
     }
 }
 

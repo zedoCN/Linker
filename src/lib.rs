@@ -1,3 +1,4 @@
+mod codec;
 pub mod identity;
 pub mod mapping;
 pub mod relay;
@@ -9,3 +10,4 @@ pub mod secure;
 mod tunnel;
 mod udp_crypto;
 mod udp_mapping;
+mod wire;

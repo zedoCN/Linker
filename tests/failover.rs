@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result};
 use linker::{
     identity::Identity,
-    mapping::HostMapping,
+    mapping::{Compression, HostMapping},
     relay::{RelayLimits, RelayLink, RelayPath, quic_endpoint, serve_mixed, tls_server},
     relay_tls::ClientCredentials,
     room::{RelayOptions, RelayPolicy, RoomGuest, RoomHost},
@@ -85,13 +85,12 @@ async fn only_the_client_with_blocked_udp_falls_back_to_tcp_within_five_seconds(
             Arc::new(Identity::generate()?),
             relay_address.clone(),
             vec![
-                HostMapping::Tcp {
-                    target: target_address,
-                },
+                HostMapping::tcp(target_address),
                 HostMapping::Udp {
                     target: udp_address,
                     max_payload: 1024,
                     idle_seconds: 10,
+                    compression: Compression::Off,
                 },
             ],
             None,

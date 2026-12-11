@@ -12,6 +12,7 @@ base64 = "0.22"
 bytes = "1"
 directories = "6"
 getrandom = "0.4"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 axum = "0.8"
 open = "5.4"
 postcard = { version = "1", features = ["use-std"] }

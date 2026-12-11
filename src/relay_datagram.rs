@@ -19,8 +19,10 @@ use crate::relay::{RelayRead, RelayWrite};
 
 const QUEUE: usize = 16;
 const ID_LEN: usize = 16;
-const MAX_FRAME: usize =
-    crate::mapping::MAX_UDP_PAYLOAD as usize + ID_LEN + crate::udp_crypto::OVERHEAD;
+const MAX_FRAME: usize = crate::mapping::MAX_UDP_PAYLOAD as usize
+    + ID_LEN
+    + crate::udp_crypto::OVERHEAD
+    + crate::codec::UDP_RAW_HEADER;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 
 type Id = [u8; ID_LEN];

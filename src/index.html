@@ -34,10 +34,20 @@
               <label>游戏协议<select name="protocol"><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
               <label>本机游戏地址<input name="target" required placeholder="127.0.0.1:25565" autocomplete="off"></label>
             </div>
-            <div class="mapping-options" hidden>
-              <label>UDP 报文上限（字节）<input name="max_payload" type="number" min="1" max="8192" value="1200" required disabled></label>
-              <label>空闲回收（秒）<input name="idle_seconds" type="number" min="1" max="600" value="30" required disabled></label>
-            </div>
+            <details class="mapping-tuning">
+              <summary>分帧与压缩</summary>
+              <div class="mapping-options" data-protocol="tcp">
+                <label>TCP 块上限（字节）<input name="chunk_bytes" type="number" min="256" max="16384" value="8192" required></label>
+              </div>
+              <div class="mapping-options" data-protocol="udp" hidden>
+                <label>UDP 报文上限（字节）<input name="max_payload" type="number" min="1" max="8192" value="1200" required disabled></label>
+                <label>空闲回收（秒）<input name="idle_seconds" type="number" min="1" max="600" value="30" required disabled></label>
+              </div>
+              <div class="mapping-options">
+                <label>游戏载荷压缩<select name="compression"><option value="off">关闭</option><option value="lz4">LZ4</option></select></label>
+                <label class="compression-threshold" hidden>LZ4 起压尺寸（字节）<input name="min_bytes" type="number" min="1" max="8192" value="256" required disabled></label>
+              </div>
+            </details>
             <button class="mapping-remove" type="button" hidden>移除映射</button>
           </fieldset>
         </template>
@@ -83,23 +93,29 @@
           <label class="scope">查看<select id="scope"></select></label>
         </div>
         <div class="metrics">
-          <div><span>上行</span><strong id="up-rate">—</strong></div>
-          <div><span>下行</span><strong id="down-rate">—</strong></div>
-          <div><span>端到端 RTT</span><strong id="rtt">—</strong></div>
+          <div><span id="up-label">上行</span><strong id="up-rate">—</strong></div>
+          <div><span id="down-label">下行</span><strong id="down-rate">—</strong></div>
+          <div><span id="rtt-label">端到端 RTT</span><strong id="rtt">—</strong></div>
         </div>
         <canvas id="chart" height="176" role="img" aria-label="最近 15 分钟的上行和下行曲线"></canvas>
-        <div class="chart-note"><span><b class="up-dot"></b> 上行 &nbsp; <b class="down-dot"></b> 下行</span><span id="scale">最近 15 分钟</span></div>
+        <div class="chart-note"><span><b class="up-dot"></b> <span id="up-legend">上行</span> &nbsp; <b class="down-dot"></b> <span id="down-legend">下行</span></span><span id="scale">最近 15 分钟</span></div>
       </div>
       <details class="diagnostics">
         <summary>成员与线路诊断</summary>
         <p>本机到中继 <strong id="relay-path">—</strong> · RTT <strong id="relay-rtt">—</strong></p>
+        <dl class="wire-totals">
+          <div><dt>线路累计发送</dt><dd id="wire-sent">—</dd></div>
+          <div><dt>线路累计接收</dt><dd id="wire-received">—</dd></div>
+          <div><dt>QUIC 丢包估计</dt><dd id="wire-lost-packets">未知</dd></div>
+        </dl>
+        <p class="field-hint" id="wire-note"></p>
         <p id="link-reason" aria-live="polite" hidden></p>
         <label class="scope">本机接入策略<select id="room-policy">
           <option value="auto">自动</option><option value="prefer_udp">优先 UDP</option><option value="tcp_only">仅 TCP</option>
         </select></label>
         <div class="table-wrap">
           <table>
-            <thead><tr><th scope="col">成员</th><th scope="col">状态</th><th scope="col">端到端 RTT</th><th scope="col">对端到中继 RTT</th><th scope="col">TCP 连接</th><th scope="col" id="udp-column" hidden>本机 UDP</th><th scope="col">操作</th></tr></thead>
+            <thead><tr><th scope="col">成员</th><th scope="col">状态</th><th scope="col">端到端 RTT</th><th scope="col">对端到中继 RTT</th><th scope="col">TCP 连接</th><th scope="col" id="udp-column" hidden>本机 UDP</th><th scope="col">本机映射</th><th scope="col">操作</th></tr></thead>
             <tbody id="members"></tbody>
           </table>
         </div>

@@ -21,7 +21,7 @@ use crate::{
     mapping::{
         HostMapping, LocalMapping, LocalMappingView, MAX_MAPPINGS, MappingOffer, RoomMappings,
     },
-    relay::{Registration, RelayLink, RelayPath, RouteId},
+    relay::{Registration, RelayLink, RelayPath, RouteId, WireCounters},
     relay_datagram::DatagramCircuit,
     relay_tls::ClientCredentials,
     secure::{RoomId, SecureChannel},
@@ -55,6 +55,8 @@ pub struct LinkSnapshot {
     pub rtt_ms: Option<f64>,
     pub reason: Option<&'static str>,
     pub policy: RelayPolicy,
+    pub wire: Option<WireCounters>,
+    pub wire_epoch: Option<u64>,
 }
 
 type ActiveLink = (Option<Arc<RelayLink>>, Option<&'static str>);
@@ -72,6 +74,8 @@ fn link_snapshot(state: &LinkState, policy: RelayPolicy) -> LinkSnapshot {
             .map(|rtt| rtt.as_secs_f64() * 1000.0),
         reason: state.1,
         policy,
+        wire: state.0.as_ref().map(|link| link.wire_counters()),
+        wire_epoch: state.0.as_ref().map(|link| link.wire_epoch()),
     }
 }
 
@@ -243,7 +247,7 @@ impl RoomHost {
         Self::open_mappings(
             identity,
             address,
-            vec![HostMapping::Tcp { target }],
+            vec![HostMapping::tcp(target)],
             lifetime,
             options,
         )

@@ -59,12 +59,27 @@ function addMappingField(target = '') {
   const address = field.querySelector('[name=target]');
   address.value = target;
   const protocol = field.querySelector('[name=protocol]');
-  protocol.onchange = () => {
-    const udp = protocol.value === 'udp';
-    const options = field.querySelector('.mapping-options');
-    options.hidden = !udp;
-    for (const input of options.querySelectorAll('input')) input.disabled = !udp;
-  };
+  const compression = field.querySelector('[name=compression]');
+  const threshold = field.querySelector('[name=min_bytes]');
+  const tcpLimit = field.querySelector('[name=chunk_bytes]');
+  const udpLimit = field.querySelector('[name=max_payload]');
+  function syncTuning() {
+    for (const options of field.querySelectorAll('[data-protocol]')) {
+      options.hidden = options.dataset.protocol !== protocol.value;
+      for (const input of options.querySelectorAll('input')) input.disabled = options.hidden;
+    }
+    threshold.disabled = compression.value === 'off';
+    threshold.closest('label').hidden = threshold.disabled;
+    const limit = protocol.value === 'tcp' ? tcpLimit : udpLimit;
+    threshold.max = limit.value || limit.max;
+  }
+  protocol.onchange = compression.onchange = syncTuning;
+  tcpLimit.oninput = udpLimit.oninput = syncTuning;
+  field.addEventListener('invalid', event => {
+    const detail = event.target.closest('details');
+    if (detail) detail.open = true;
+  }, true);
+  syncTuning();
   field.querySelector('.mapping-remove').onclick = () => {
     const previous = field.previousElementSibling || field.nextElementSibling;
     field.remove();
@@ -80,12 +95,17 @@ el('mapping-add').onclick = () => addMappingField().focus();
 
 function hostMappings() {
   return [...el('mapping-fields').children].map(field => {
-    const target = field.querySelector('[name=target]').value.trim();
-    if (field.querySelector('[name=protocol]').value === 'tcp') return {tcp: {target}};
+    const value = name => field.querySelector(`[name=${name}]`).value;
+    const target = value('target').trim();
+    const compression = value('compression') === 'off'
+      ? 'off' : {lz4: {min_bytes: Number(value('min_bytes'))}};
+    if (value('protocol') === 'tcp') {
+      return {tcp: {target, chunk_bytes: Number(value('chunk_bytes')), compression}};
+    }
     return {udp: {
-      target,
-      max_payload: Number(field.querySelector('[name=max_payload]').value),
-      idle_seconds: Number(field.querySelector('[name=idle_seconds]').value),
+      target, compression,
+      max_payload: Number(value('max_payload')),
+      idle_seconds: Number(value('idle_seconds')),
     }};
   });
 }
@@ -178,6 +198,12 @@ function update(sample) {
   renderMappings(room, host);
   el('relay-path').textContent = pathName(room.link.path);
   el('relay-rtt').textContent = milliseconds(room.link.rtt_ms);
+  const wire = room.link.wire;
+  el('wire-sent').textContent = formatBytes(wire?.sent);
+  el('wire-received').textContent = formatBytes(wire?.received);
+  el('wire-lost-packets').textContent = wire?.lost_packets == null ? '未知' : `${wire.lost_packets} 包`;
+  el('wire-note').textContent = room.link.path === 'quic' ? '统计 UDP 载荷字节，含 QUIC 协议开销与重传。'
+    : room.link.path === 'tcp' ? '统计 TCP 套接字字节，含 TLS 记录和握手。' : '';
   if (!el('room-policy').disabled) el('room-policy').value = room.link.policy;
   const reason = room.link.reason;
   const detail = reason ? reason + (room.online ? '，已重新接入。若游戏断开，请重新连接。' : '。') : '';
@@ -194,7 +220,8 @@ function renderMappings(room, host) {
   const title = el('mapping-heading');
   title.textContent = host ? '端口映射' : '填入游戏的本地地址';
   const entries = room.mappings.map((mapping, index) => {
-    const udp = host ? mapping.udp : mapping.offer.udp;
+    const {tcp, udp} = host ? mapping : mapping.offer;
+    const config = udp || tcp;
     const labelText = `${udp ? 'UDP' : 'TCP'} ${index + 1}`;
     const item = document.createElement('li');
     const row = document.createElement('div');
@@ -203,7 +230,7 @@ function renderMappings(room, host) {
       const label = document.createElement('strong');
       label.textContent = labelText;
       const address = document.createElement('code');
-      address.textContent = (udp || mapping.tcp).target;
+      address.textContent = config.target;
       row.append(label, address);
     } else {
       const label = document.createElement('label');
@@ -221,11 +248,12 @@ function renderMappings(room, host) {
       row.append(label, button);
     }
     item.append(row);
-    if (udp) {
-      const meta = document.createElement('small');
-      meta.textContent = `报文上限 ${udp.max_payload} B · 空闲回收 ${udp.idle_seconds} 秒`;
-      item.append(meta);
-    }
+    const meta = document.createElement('small');
+    const framing = udp ? `报文上限 ${udp.max_payload} B · 空闲回收 ${udp.idle_seconds} 秒`
+      : `块上限 ${tcp.chunk_bytes} B`;
+    const lz4 = config.compression.lz4;
+    meta.textContent = `${framing} · ${lz4 ? `LZ4 ≥ ${lz4.min_bytes} B` : '压缩关闭'}`;
+    item.append(meta);
     return item;
   });
   el('room-mappings').replaceChildren(...entries);
@@ -238,6 +266,25 @@ el('room-policy').onchange = event => action(event.currentTarget, async () => {
 });
 
 const milliseconds = value => value == null ? '—' : `${value.toFixed(1)} ms`;
+const codecTime = nanoseconds => `${(nanoseconds / 1e6).toFixed(3)} ms`;
+
+function mappingMetrics(mappings, host) {
+  const details = document.createElement('details');
+  details.className = 'mapping-metrics';
+  const summary = document.createElement('summary');
+  summary.textContent = `${mappings.length} 条映射`;
+  const list = document.createElement('ul');
+  for (const [index, mapping] of mappings.entries()) {
+    const item = document.createElement('li');
+    const label = document.createElement('strong');
+    label.textContent = `${(host ? mapping.udp : mapping.offer.udp) ? 'UDP' : 'TCP'} ${index + 1}`;
+    item.append(label, document.createElement('div'), document.createElement('small'));
+    list.append(item);
+  }
+  details.append(summary, list);
+  return details;
+}
+
 function members(room) {
   const host = room.role === 'host';
   const udp = room.mappings.some(mapping => host ? !!mapping.udp : !!mapping.offer.udp);
@@ -251,6 +298,7 @@ function members(room) {
     const previous = select.value;
     select.replaceChildren(new Option(host ? '房间总计' : '我的连接', 'all'));
     if (host) select.add(new Option('房主本机', 'host'));
+    select.add(new Option('本机中继线路', 'wire'));
     for (const member of room.members) {
       if (host) select.add(new Option(`成员 ${member.id}`, member.id));
       const row = container.insertRow();
@@ -263,6 +311,7 @@ function members(room) {
         const cell = row.insertCell();
         cell.append(document.createElement('div'), document.createElement('small'));
       }
+      row.insertCell().append(mappingMetrics(room.mappings, host));
       if (host) {
         const button = document.createElement('button');
         button.textContent = '撤销';
@@ -290,14 +339,27 @@ function members(room) {
       const {udp_associations, udp_budget, udp_oversize, udp_dropped, udp_rejected} = member.counters;
       const [active, dropped] = row.cells[5].children;
       const budget = udp_budget == null ? '—' : `${udp_budget} B`;
-      active.textContent = member.online ? `关联 ${udp_associations} · 线路上限 ${budget}` : '—';
+      active.textContent = member.online ? `关联 ${udp_associations} · 原样报文上限 ${budget}` : '—';
       dropped.textContent = member.online ? `超限 ${udp_oversize} · 丢弃 ${udp_dropped} · 拒绝 ${udp_rejected}` : '';
+    }
+    const mappings = row.querySelector('.mapping-metrics');
+    mappings.hidden = !member.online;
+    for (const [mapping, item] of [...mappings.querySelectorAll('li')].entries()) {
+      const counts = member.counters.mappings[mapping];
+      const [, traffic, codec] = item.children;
+      traffic.textContent = counts ? `原始发送 ${formatBytes(counts.tx_input_bytes)} → 编码 ${formatBytes(counts.tx_encoded_bytes)} · 收到 ${formatBytes(counts.rx_payload_bytes)}` : '—';
+      codec.textContent = counts ? `压缩 ${counts.compressed_frames} 帧 · 压缩耗时 ${codecTime(counts.compression_ns)} · 解压耗时 ${codecTime(counts.decompression_ns)}` : '';
     }
   }
 }
 
 function values(sample, scope) {
   const room = sample.room;
+  if (scope === 'wire') {
+    if (!room.online || !room.link.wire || room.link.wire_epoch == null) return null;
+    return {members: room.link.wire_epoch, upstream: room.link.wire.sent,
+      downstream: room.link.wire.received, rtt: room.link.rtt_ms};
+  }
   const host = room.role === 'host';
   const active = room.members.filter(member => member.online && (scope === 'all' || scope === 'host' || String(member.id) === scope));
   if (!room.online || (!host && !active.length) || (!active.length && scope !== 'all' && scope !== 'host')) return null;
@@ -311,16 +373,22 @@ function values(sample, scope) {
     rtt: active.length === 1 ? active[0].counters.rtt_ms : null};
 }
 
-function rate(value) {
+function formatBytes(value) {
   if (value == null) return '—';
-  if (value >= 1048576) return `${(value / 1048576).toFixed(1)} MiB/s`;
-  if (value >= 1024) return `${(value / 1024).toFixed(1)} KiB/s`;
-  return `${Math.round(value)} B/s`;
+  if (value >= 1073741824) return `${(value / 1073741824).toFixed(2)} GiB`;
+  if (value >= 1048576) return `${(value / 1048576).toFixed(1)} MiB`;
+  if (value >= 1024) return `${(value / 1024).toFixed(1)} KiB`;
+  return `${Math.round(value)} B`;
 }
+const rate = value => value == null ? '—' : `${formatBytes(value)}/s`;
 
 function draw() {
   if (!latest?.room) return;
   const scope = el('scope').value;
+  const wire = scope === 'wire';
+  el('up-label').textContent = el('up-legend').textContent = wire ? '发往中继' : '上行';
+  el('down-label').textContent = el('down-legend').textContent = wire ? '来自中继' : '下行';
+  el('rtt-label').textContent = wire ? '本机到中继 RTT' : '端到端 RTT';
   const points = [];
   for (let index = 1; index < samples.length; index++) {
     const previous = samples[index - 1];
@@ -338,6 +406,7 @@ function draw() {
   el('down-rate').textContent = rate(points.at(-1)?.down);
   el('rtt').textContent = milliseconds(values(latest, scope)?.rtt);
   const canvas = el('chart');
+  canvas.setAttribute('aria-label', wire ? '最近 15 分钟的本机中继线路曲线' : '最近 15 分钟的游戏载荷曲线');
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
   const pixels = window.devicePixelRatio || 1;
@@ -388,7 +457,9 @@ async function start() {
   stream.onerror = () => {
     el('status').dataset.online = false;
     el('status').lastElementChild.textContent = '正在重新连接本地界面';
-    for (const id of ['up-rate', 'down-rate', 'rtt']) el(id).textContent = '—';
+    for (const id of ['up-rate', 'down-rate', 'rtt', 'wire-sent', 'wire-received']) el(id).textContent = '—';
+    el('wire-lost-packets').textContent = '未知';
+    el('wire-note').textContent = '';
   };
 }
 start().catch(error => message(error.message, true));

@@ -329,7 +329,7 @@ async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> Web
     }
     let mappings = match (body.mappings, body.target) {
         (Some(mappings), None) => mappings,
-        (None, Some(target)) => vec![HostMapping::Tcp { target }],
+        (None, Some(target)) => vec![HostMapping::tcp(target)],
         (Some(_), Some(_)) => return Err(anyhow!("请只提交一种映射配置").into()),
         (None, None) => return Err(anyhow!("请至少配置一条游戏映射").into()),
     };

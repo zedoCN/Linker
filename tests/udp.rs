@@ -3,7 +3,7 @@ use std::{collections::HashSet, fs, net::SocketAddr, sync::Arc, time::Duration};
 use anyhow::{Context, Result};
 use linker::{
     identity::Identity,
-    mapping::HostMapping,
+    mapping::{Compression, HostMapping},
     relay::{RelayLimits, RelayPath, quic_endpoint, serve_mixed, tls_server},
     room::{RelayOptions, RelayPolicy, RoomGuest, RoomHost},
 };
@@ -34,10 +34,10 @@ async fn udp_mapping_preserves_packets_and_sources_across_relay_paths() -> Resul
         let tcp_target = TcpListener::bind("127.0.0.1:0").await?;
         let tcp_target_addr = tcp_target.local_addr()?;
         let tcp_game = tokio::spawn(async move {
-            let (mut conn, _) = tcp_target.accept().await?;
-            let mut input = [0; 8];
-            conn.read_exact(&mut input).await?;
-            conn.write_all(&input).await
+            let (conn, _) = tcp_target.accept().await?;
+            let (mut read, mut write) = conn.into_split();
+            tokio::io::copy(&mut read, &mut write).await?;
+            write.shutdown().await
         });
         let (udp_a, mut udp_a_events, game_a) = udp_game().await?;
         let (udp_b, mut udp_b_events, game_b) = udp_game().await?;
@@ -51,16 +51,20 @@ async fn udp_mapping_preserves_packets_and_sources_across_relay_paths() -> Resul
             vec![
                 HostMapping::Tcp {
                     target: tcp_target_addr,
+                    chunk_bytes: 1024,
+                    compression: Compression::Lz4 { min_bytes: 128 },
                 },
                 HostMapping::Udp {
                     target: udp_a,
                     max_payload: 900,
                     idle_seconds: 1,
+                    compression: Compression::Off,
                 },
                 HostMapping::Udp {
                     target: udp_b,
                     max_payload: 8192,
                     idle_seconds: 1,
+                    compression: Compression::Lz4 { min_bytes: 128 },
                 },
             ],
             None,
@@ -85,10 +89,17 @@ async fn udp_mapping_preserves_packets_and_sources_across_relay_paths() -> Resul
         assert_eq!(guest.link_snapshot().path, Some(RelayPath::Quic));
 
         let mut tcp_client = TcpStream::connect(ports[0]).await?;
-        tcp_client.write_all(b"tcp echo").await?;
-        let mut echoed = [0; 8];
+        let payload = vec![7; 17 * 1024 + 3];
+        tcp_client.write_all(&payload).await?;
+        let mut echoed = vec![0; payload.len()];
         tcp_client.read_exact(&mut echoed).await?;
-        assert_eq!(&echoed, b"tcp echo");
+        assert_eq!(echoed, payload);
+        tcp_client.shutdown().await?;
+        let tcp = &guest.snapshot().counters.mappings[0];
+        assert!(tcp.compressed_frames > 0);
+        assert_eq!(tcp.tx_input_bytes, payload.len() as u64);
+        assert_eq!(tcp.rx_payload_bytes, payload.len() as u64);
+        assert!(tcp.tx_encoded_bytes < tcp.tx_input_bytes);
 
         let mut sources = Vec::new();
         for _ in 0..3 {
@@ -128,10 +139,17 @@ async fn udp_mapping_preserves_packets_and_sources_across_relay_paths() -> Resul
             .udp_budget
             .context("missing path budget")? as usize;
         assert!((900..8192).contains(&budget));
-        echo(&other_mapping, &vec![7; budget]).await?;
+        let mut incompressible = vec![0; budget + 1];
+        getrandom::fill(&mut incompressible).map_err(|error| anyhow::anyhow!("{error}"))?;
+        echo(&other_mapping, &incompressible[..budget]).await?;
         assert_eq!(udp_b_events.recv().await.unwrap().1.len(), budget);
+        echo(&other_mapping, &[42; 4096]).await?;
+        assert_eq!(udp_b_events.recv().await.unwrap().1, vec![42; 4096]);
+        let udp = &guest.snapshot().counters.mappings[2];
+        assert_eq!(udp.compressed_frames, 1);
+        assert!(udp.tx_encoded_bytes < udp.tx_input_bytes);
         sources[0].send(&[8; 4096]).await?;
-        other_mapping.send(&vec![9; budget + 1]).await?;
+        other_mapping.send(&incompressible).await?;
         timeout(Duration::from_secs(1), async {
             while guest.snapshot().counters.udp_oversize < 2 {
                 sleep(Duration::from_millis(10)).await;

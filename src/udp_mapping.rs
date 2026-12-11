@@ -52,6 +52,7 @@ impl Drop for Association {
 
 pub(crate) async fn run(
     side: Side,
+    mapping: usize,
     max_payload: usize,
     idle: Duration,
     inbound: mpsc::Receiver<Packet>,
@@ -63,8 +64,21 @@ pub(crate) async fn run(
         "UDP 映射配置无效"
     );
     match side {
-        Side::Host(target) => host(target, max_payload, idle, inbound, outbound, stats).await,
-        Side::Guest(listener) => guest(listener, max_payload, idle, inbound, outbound, stats).await,
+        Side::Host(target) => {
+            host(target, mapping, max_payload, idle, inbound, outbound, stats).await
+        }
+        Side::Guest(listener) => {
+            guest(
+                listener,
+                mapping,
+                max_payload,
+                idle,
+                inbound,
+                outbound,
+                stats,
+            )
+            .await
+        }
     }
 }
 
@@ -76,6 +90,7 @@ struct GuestFlow {
 
 async fn guest(
     socket: Arc<UdpSocket>,
+    mapping: usize,
     max_payload: usize,
     idle: Duration,
     mut inbound: mpsc::Receiver<Packet>,
@@ -164,7 +179,7 @@ async fn guest(
                 }
                 let result = timeout(LOCAL_SEND_TIMEOUT.min(idle), socket.send_to(&packet.payload, source)).await;
                 if matches!(result, Ok(Ok(size)) if size == packet.payload.len()) {
-                    stats.received.fetch_add(packet.payload.len() as u64, Relaxed);
+                    stats.delivered(mapping, packet.payload.len());
                     flow.expires = Instant::now() + idle;
                 } else {
                     stats.udp_dropped.fetch_add(1, Relaxed);
@@ -176,6 +191,7 @@ async fn guest(
 
 async fn host(
     target: SocketAddr,
+    mapping: usize,
     max_payload: usize,
     idle: Duration,
     mut inbound: mpsc::Receiver<Packet>,
@@ -216,7 +232,7 @@ async fn host(
                         let flow = packet.flow;
                         tasks.spawn(async move {
                             let stats = &association.0;
-                            if run_host_flow(target, flow, max_payload, idle, receiver, output, stats)
+                            if run_host_flow(target, (mapping, flow), max_payload, idle, receiver, output, stats)
                                 .await.is_err()
                             {
                                 stats.udp_dropped.fetch_add(1, Relaxed);
@@ -237,7 +253,7 @@ async fn host(
 
 async fn run_host_flow(
     target: SocketAddr,
-    flow: u64,
+    (mapping, flow): (usize, u64),
     max_payload: usize,
     idle: Duration,
     mut inbound: mpsc::Receiver<Packet>,
@@ -261,7 +277,7 @@ async fn run_host_flow(
                 let result = timeout(LOCAL_SEND_TIMEOUT.min(idle), socket.send(&packet.payload)).await;
                 match result {
                     Ok(Ok(size)) if size == packet.payload.len() => {
-                        stats.received.fetch_add(size as u64, Relaxed);
+                        stats.delivered(mapping, size);
                         expires = Instant::now() + idle;
                     }
                     Ok(Err(error)) => return Err(error.into()),

@@ -23,11 +23,11 @@
 
 ## 端到端握手和重接
 
-阶段 1 使用 `snow` 的 `Noise_IK_25519_ChaChaPoly_BLAKE2s`。加入者是发起方，从邀请获得房主静态公钥。房主是响应方，通过握手取得加入者的静态公钥。Noise prologue 依次拼接 ASCII `linker-room` 加一个零字节、两字节大端版本号和 16 字节原始房间 ID，用来绑定协议、版本及房间。阶段 3 起版本号为 `2`。房主身份不匹配、协议不兼容或认证失败时终止握手并呈现对应原因。[Noise IK 握手](https://noiseprotocol.org/noise.html#interactive-handshake-patterns-fundamental) · [Noise prologue](https://noiseprotocol.org/noise.html#prologue) · [snow 握手接口](https://docs.rs/snow/latest/snow/struct.HandshakeState.html)
+阶段 1 使用 `snow` 的 `Noise_IK_25519_ChaChaPoly_BLAKE2s`。加入者是发起方，从邀请获得房主静态公钥。房主是响应方，通过握手取得加入者的静态公钥。Noise prologue 依次拼接 ASCII `linker-room` 加一个零字节、两字节大端版本号和 16 字节原始房间 ID，用来绑定协议、版本及房间。阶段 4 的版本号为 `3`。房主身份不匹配、协议不兼容或认证失败时终止握手并呈现对应原因。[Noise IK 握手](https://noiseprotocol.org/noise.html#interactive-handshake-patterns-fundamental) · [Noise prologue](https://noiseprotocol.org/noise.html#prologue) · [snow 握手接口](https://docs.rs/snow/latest/snow/struct.HandshakeState.html)
 
 1. 客户端验证中继 TLS 身份，再建立有序的端到端通道。中继按临时路由号转发、限制握手与帧的长度及空闲时间。
 2. 双方完成两条 Noise 握手消息，本阶段握手载荷为空。房间授权、映射、诊断和游戏数据在握手完成后传送。外层 TLS/QUIC 也在握手完成后才处理会修改状态的操作。
-3. 加入者在第一条加密传输记录里提交当前邀请凭据，或者请求恢复已授予本设备的成员资格。房主在收到并验证这条记录后才改变成员状态。中继协议 `linker-relay/3` 下，房主初步核对加入资格后发送映射清单，加入者先绑定本地监听端口并确认，房主再次检查授权后才提交成员状态。加入者收到授权成功后才发送游戏数据。
+3. 加入者在第一条加密传输记录里提交当前邀请凭据，或者请求恢复已授予本设备的成员资格。房主在收到并验证这条记录后才改变成员状态。中继协议 `linker-relay/4` 下，房主初步核对加入资格后发送映射清单，加入者先绑定本地监听端口并确认，房主再次检查授权后才提交成员状态。加入者收到授权成功后才发送游戏数据。
 4. 每对房间端点使用一条有序可靠通道传送房间控制和 TCP 流，每条 Noise 消息前使用两字节大端长度，接收上限为 65,535 字节，且受本机更小的帧上限约束。房间控制和游戏流在加密记录内分帧，通过帧内标识区分映射与连接。`snow::TransportState` 为两个方向维护各自的加密计数器。篡改、重放或序列异常导致认证失败时结束该加密会话。[Noise 消息格式](https://noiseprotocol.org/noise.html#message-format)
 5. 接入断开、换线或需要更换密钥时，执行新的完整握手，使用新会话密钥和计数器，房主重新检查当前成员资格。授权成功后替换该成员的旧会话并关闭旧游戏流，其他成员及房主到中继的健康接入继续使用原连接。阶段 2 的恢复目标是新游戏连接可通，Minecraft 可按提示重新连接。[snow 有序传输接口](https://docs.rs/snow/latest/snow/struct.TransportState.html)
 
@@ -35,7 +35,7 @@
 
 双方在经过 Noise 保护的加入请求与映射清单里分别提供 32 字节的随机种子。以房主种子为盐、加入者种子为输入，用 HKDF-SHA256 派生两把 ChaCha20-Poly1305 密钥。HKDF info 由 `linker-udp/1` 和方向标签 `/guest-to-host` 或 `/host-to-guest` 组成。每次重新加入都重新生成种子，重建数据报关联。
 
-端到端线格式为 8 字节大端序号、密文、16 字节认证标签。明文依次是一字节的映射索引、8 字节大端来源标识和完整游戏报文。nonce 是四个零字节后接序号，AAD 是 `linker-udp/1`。每方向序号独立，从 0 开始。接收端允许 128 个序号范围内的乱序包，认证成功才更新窗口，拒绝重复、过旧或认证失败的数据报。
+端到端线格式为 8 字节大端序号、密文、16 字节认证标签。明文依次是一字节的映射索引、8 字节大端来源标识和编码后的完整游戏报文。编码负载使用 Postcard 枚举，变体 0 为字节数组，变体 1 为声明的解压长度（u16）及 LZ4 块。TCP 游戏数据在可靠通道内使用同一负载格式。压缩块在检查映射策略和声明长度后才解码，解码结果必须与声明长度相符。nonce 是四个零字节后接序号，AAD 是 `linker-udp/1`。每方向序号独立，从 0 开始。接收端允许 128 个序号范围内的乱序包，认证成功才更新窗口，拒绝重复、过旧或认证失败的数据报。
 
 接入线路在密文前携带 16 字节临时通道标识。中继在主房间转发流存续期间绑定通道到两条接入连接。客户端只在授权后处理游戏报文。TCP/TLS 的数据报通道在外层使用两字节大端长度，每帧保留完整报文。
 

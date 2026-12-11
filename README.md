@@ -87,3 +87,13 @@ UDP 映射可设最大报文字节数和空闲时间。实际可用大小同时�
 cargo test --locked --example udp-probe
 cargo test --locked --test udp
 ```
+
+## 性能与压缩
+
+开房时可逐条调整 TCP 块尺寸、UDP 报文上限，并选用 LZ4 或保持默认关闭。线路视图显示本机到中继的收发，成员诊断显示各映射的有效载荷、编码后字节和编解码耗时。
+
+```sh
+cargo run --release --locked --example perf-probe -- --path both --corpus both --chunk 1024,8192 --compression both --min-bytes 256
+```
+
+探针在回环网启动实际中继和房间，用并发回显负载测量有效吞吐及小包尾延迟。参数、口径和阶段 4 记录见[性能基线](docs/performance.md)。

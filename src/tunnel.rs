@@ -18,7 +18,8 @@ use tokio::{
 };
 
 use crate::{
-    mapping::{HostMapping, LocalMapping, MappingOffer, RoomMappings},
+    codec::{Payload, UDP_RAW_HEADER},
+    mapping::{HostMapping, LocalMapping, MAX_MAPPINGS, MappingOffer, RoomMappings},
     relay::{RelayLink, RelayPath, RelayRead, RelayWrite},
     relay_datagram::DatagramCircuit,
     secure::SecureChannel,
@@ -26,8 +27,8 @@ use crate::{
     udp_mapping::{self, Packet, Side},
 };
 
-const CHUNK: usize = 8192;
 const MAX_STREAMS: usize = 32;
+const TCP_OUTBOUND_QUEUE: usize = 4;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) type Channel = SecureChannel<RelayRead, RelayWrite>;
@@ -49,7 +50,7 @@ pub(crate) enum Message {
         id: u32,
         mapping: u8,
     },
-    Data(u32, Vec<u8>),
+    Data(u32, Payload),
     End(u32),
     Reset(u32),
     Ping {
@@ -79,7 +80,7 @@ async fn write(
 #[derive(Default)]
 pub(crate) struct Stats {
     sent: AtomicU64,
-    pub(crate) received: AtomicU64,
+    received: AtomicU64,
     rtt_us: AtomicU64,
     remote_relay_rtt_us: AtomicU64,
     remote_relay_path: AtomicU32,
@@ -90,6 +91,8 @@ pub(crate) struct Stats {
     pub(crate) udp_oversize: AtomicU64,
     pub(crate) udp_dropped: AtomicU64,
     udp_rejected: AtomicU64,
+    mapping_count: AtomicU32,
+    mappings: [MappingStats; MAX_MAPPINGS],
 }
 
 #[derive(Clone, Serialize)]
@@ -106,9 +109,60 @@ pub struct Counters {
     pub udp_oversize: u64,
     pub udp_dropped: u64,
     pub udp_rejected: u64,
+    pub mappings: Vec<MappingCounters>,
+}
+
+#[derive(Default)]
+struct MappingStats {
+    tx_input_bytes: AtomicU64,
+    tx_encoded_bytes: AtomicU64,
+    rx_payload_bytes: AtomicU64,
+    compressed_frames: AtomicU64,
+    compression_ns: AtomicU64,
+    decompression_ns: AtomicU64,
+}
+
+#[derive(Clone, Serialize)]
+pub struct MappingCounters {
+    pub tx_input_bytes: u64,
+    pub tx_encoded_bytes: u64,
+    pub rx_payload_bytes: u64,
+    pub compressed_frames: u64,
+    pub compression_ns: u64,
+    pub decompression_ns: u64,
+}
+
+impl MappingStats {
+    fn snapshot(&self) -> MappingCounters {
+        MappingCounters {
+            tx_input_bytes: self.tx_input_bytes.load(Relaxed),
+            tx_encoded_bytes: self.tx_encoded_bytes.load(Relaxed),
+            rx_payload_bytes: self.rx_payload_bytes.load(Relaxed),
+            compressed_frames: self.compressed_frames.load(Relaxed),
+            compression_ns: self.compression_ns.load(Relaxed),
+            decompression_ns: self.decompression_ns.load(Relaxed),
+        }
+    }
 }
 
 impl Stats {
+    fn transferred(&self, mapping: usize, raw: usize, encoded: usize, compressed: bool) {
+        self.sent.fetch_add(raw as u64, Relaxed);
+        let counts = &self.mappings[mapping];
+        counts.tx_input_bytes.fetch_add(raw as u64, Relaxed);
+        counts.tx_encoded_bytes.fetch_add(encoded as u64, Relaxed);
+        if compressed {
+            counts.compressed_frames.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub(crate) fn delivered(&self, mapping: usize, bytes: usize) {
+        self.received.fetch_add(bytes as u64, Relaxed);
+        self.mappings[mapping]
+            .rx_payload_bytes
+            .fetch_add(bytes as u64, Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> Counters {
         Counters {
             sent: self.sent.load(Relaxed),
@@ -127,6 +181,10 @@ impl Stats {
             udp_oversize: self.udp_oversize.load(Relaxed),
             udp_dropped: self.udp_dropped.load(Relaxed),
             udp_rejected: self.udp_rejected.load(Relaxed),
+            mappings: self.mappings[..self.mapping_count.load(Relaxed) as usize]
+                .iter()
+                .map(MappingStats::snapshot)
+                .collect(),
         }
     }
 }
@@ -147,8 +205,14 @@ impl Drop for Task {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PipeConfig {
+    mapping: usize,
+    offer: MappingOffer,
+}
+
 struct Pipe {
-    input: mpsc::Sender<Option<Vec<u8>>>,
+    input: mpsc::Sender<Option<Payload>>,
     abort: AbortHandle,
 }
 
@@ -160,6 +224,11 @@ pub(crate) async fn run(
     datagrams: DatagramCircuit,
     crypto: DatagramCrypto,
 ) -> Result<()> {
+    let mapping_count = match &mappings {
+        RoomMappings::Host(mappings) => mappings.len(),
+        RoomMappings::Guest(mappings) => mappings.len(),
+    };
+    stats.mapping_count.store(mapping_count as u32, Relaxed);
     tokio::select! {
         result = run_tcp(channel, &mappings, link, Arc::clone(&stats)) => result,
         result = run_udp(&mappings, datagrams, crypto, stats) => result,
@@ -188,17 +257,21 @@ async fn run_tcp(
             }
         }
     }));
-    let (outbound, mut output) = mpsc::channel(32);
+    let (outbound, mut output) = mpsc::channel(TCP_OUTBOUND_QUEUE);
     let (accepted, mut local) = mpsc::channel(16);
     let mut listeners = JoinSet::new();
     if let RoomMappings::Guest(mappings) = mappings {
         for (mapping, listener) in mappings.iter().enumerate() {
-            if let LocalMapping::Tcp(listener) = listener {
+            if let LocalMapping::Tcp(listener, offer) = listener {
                 let listener = Arc::clone(listener);
+                let config = PipeConfig {
+                    mapping,
+                    offer: *offer,
+                };
                 let accepted = accepted.clone();
                 listeners.spawn(async move {
                     while let Ok((socket, _)) = listener.accept().await {
-                        if accepted.send((mapping as u8, socket)).await.is_err() {
+                        if accepted.send((config, socket)).await.is_err() {
                             break;
                         }
                     }
@@ -219,11 +292,11 @@ async fn run_tcp(
     loop {
         stats.connections.store(pipes.len() as u32, Relaxed);
         tokio::select! {
-            Some((mapping, socket)) = local.recv(), if pipes.len() < MAX_STREAMS => {
+            Some((config, socket)) = local.recv(), if pipes.len() < MAX_STREAMS => {
                 let id = next_stream;
                 next_stream = next_stream.checked_add(1).ok_or_else(|| anyhow::anyhow!("游戏流标识耗尽"))?;
-                write(&mut writer, &Message::Open { id, mapping }).await?;
-                pipes.insert(id, start_pipe(&mut tasks, id, async { Ok(socket) }, outbound.clone(), Arc::clone(&stats)));
+                write(&mut writer, &Message::Open { id, mapping: config.mapping as u8 }).await?;
+                pipes.insert(id, start_pipe(&mut tasks, id, config, async { Ok(socket) }, outbound.clone(), Arc::clone(&stats)));
             }
             message = network_rx.recv() => {
                 match message {
@@ -244,8 +317,10 @@ async fn run_tcp(
                     }
                     Some(Message::Open { id, mapping }) => {
                         let RoomMappings::Host(mappings) = mappings else { bail!("房主发送了无效的打开流请求"); };
-                        let Some(&HostMapping::Tcp { target }) = mappings.get(usize::from(mapping))
+                        let Some(host_map @ HostMapping::Tcp { target, .. }) = mappings.get(usize::from(mapping))
                         else { bail!("TCP 映射无效"); };
+                        let target = *target;
+                        let config = PipeConfig { mapping: usize::from(mapping), offer: host_map.offer() };
                         ensure!(id > last_remote_open, "游戏流标识无效");
                         last_remote_open = id;
                         if pipes.len() == MAX_STREAMS {
@@ -255,13 +330,13 @@ async fn run_tcp(
                         pipes.insert(id, start_pipe(
                             &mut tasks,
                             id,
+                            config,
                             async move { Ok(timeout(IO_TIMEOUT, TcpStream::connect(target)).await??) },
                             outbound.clone(),
                             Arc::clone(&stats),
                         ));
                     }
                     Some(Message::Data(id, data)) => {
-                        ensure!(!data.is_empty() && data.len() <= CHUNK, "游戏消息长度无效");
                         deliver(&mut pipes, &mut writer, id, Some(data)).await?;
                     }
                     Some(Message::End(id)) => {
@@ -313,7 +388,7 @@ async fn deliver(
     pipes: &mut HashMap<u32, Pipe>,
     writer: &mut crate::secure::SecureWriter<RelayWrite>,
     id: u32,
-    data: Option<Vec<u8>>,
+    data: Option<Payload>,
 ) -> Result<()> {
     if let Some(pipe) = pipes.get(&id)
         && !matches!(
@@ -338,24 +413,14 @@ async fn run_udp(
             .iter()
             .map(|mapping| match *mapping {
                 HostMapping::Tcp { .. } => None,
-                HostMapping::Udp {
-                    target,
-                    max_payload,
-                    idle_seconds,
-                } => Some((Side::Host(target), max_payload, idle_seconds)),
+                HostMapping::Udp { target, .. } => Some((Side::Host(target), mapping.offer())),
             })
             .collect(),
         RoomMappings::Guest(mappings) => mappings
             .iter()
             .map(|mapping| match mapping {
-                LocalMapping::Udp(
-                    socket,
-                    MappingOffer::Udp {
-                        max_payload,
-                        idle_seconds,
-                    },
-                ) => Some((Side::Guest(Arc::clone(socket)), *max_payload, *idle_seconds)),
-                _ => None,
+                LocalMapping::Udp(socket, offer) => Some((Side::Guest(Arc::clone(socket)), *offer)),
+                LocalMapping::Tcp(..) => None,
             })
             .collect(),
     };
@@ -367,7 +432,8 @@ async fn run_udp(
     let mut inputs = Vec::with_capacity(configs.len());
     let mut tasks = JoinSet::new();
     for (index, config) in configs.into_iter().enumerate() {
-        inputs.push(config.map(|(side, max_payload, idle_seconds)| {
+        inputs.push(config.map(|(side, offer)| {
+            let MappingOffer::Udp { idle_seconds, .. } = offer else { unreachable!("UDP offer"); };
             let (input, inbound) = mpsc::channel(16);
             let (outbound, mut output) = mpsc::channel::<Packet>(8);
             let stats = Arc::clone(&stats);
@@ -382,11 +448,11 @@ async fn run_udp(
                     Ok(())
                 };
                 tokio::select! {
-                    result = udp_mapping::run(side, usize::from(max_payload), Duration::from_secs(u64::from(idle_seconds)), inbound, outbound, Arc::clone(&stats)) => result,
+                    result = udp_mapping::run(side, index, offer.payload_limit(), Duration::from_secs(u64::from(idle_seconds)), inbound, outbound, Arc::clone(&stats)) => result,
                     result = forwarding => result,
                 }
             });
-            input
+            (input, offer)
         }));
     }
     drop(uplink);
@@ -395,30 +461,48 @@ async fn run_udp(
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                stats.udp_budget.store(datagrams.budget().saturating_sub(OVERHEAD) as u32 + 1, Relaxed);
+                stats.udp_budget.store(datagrams.budget().saturating_sub(OVERHEAD + UDP_RAW_HEADER) as u32 + 1, Relaxed);
             }
             message = outgoing.recv() => {
                 let Some((mapping, packet)) = message else { bail!("没有可用的 UDP 映射"); };
-                if packet.payload.len() + OVERHEAD > datagrams.budget() {
+                let index = usize::from(mapping);
+                let (_, offer) = inputs[index].as_ref().expect("outgoing UDP mapping");
+                let raw_len = packet.payload.len();
+                let (payload, elapsed) = Payload::encode(packet.payload, offer.compression());
+                stats.mappings[index].compression_ns.fetch_add(elapsed, Relaxed);
+                let body = postcard::to_stdvec(&payload)?;
+                if body.len() + OVERHEAD > datagrams.budget() {
                     stats.udp_oversize.fetch_add(1, Relaxed);
                     continue;
                 }
-                let frame = crypto.seal(mapping, packet.flow, &packet.payload)?;
+                let frame = crypto.seal(mapping, packet.flow, &body)?;
                 if datagrams.send(&frame) {
-                    stats.sent.fetch_add(packet.payload.len() as u64, Relaxed);
+                    stats.transferred(index, raw_len, body.len(), payload.is_compressed());
                 } else {
                     stats.udp_dropped.fetch_add(1, Relaxed);
                 }
             }
             frame = datagrams.recv() => {
                 let Some(frame) = frame else { bail!("中继 UDP 通道已结束"); };
-                let Ok((mapping, flow, payload)) = crypto.open(&frame) else {
+                let Ok((mapping, flow, body)) = crypto.open(&frame) else {
                     stats.udp_rejected.fetch_add(1, Relaxed);
                     continue;
                 };
-                let delivered = inputs.get(usize::from(mapping)).and_then(Option::as_ref)
-                    .is_some_and(|sender| sender.try_send(Packet { flow, payload }).is_ok());
-                if !delivered {
+                let index = usize::from(mapping);
+                let Some((input, offer)) = inputs.get(index).and_then(Option::as_ref) else {
+                    stats.udp_rejected.fetch_add(1, Relaxed);
+                    continue;
+                };
+                let Ok((payload, [])) = postcard::take_from_bytes::<Payload>(&body) else {
+                    stats.udp_rejected.fetch_add(1, Relaxed);
+                    continue;
+                };
+                let Ok((payload, elapsed)) = payload.decode(offer.compression(), offer.payload_limit()) else {
+                    stats.udp_rejected.fetch_add(1, Relaxed);
+                    continue;
+                };
+                stats.mappings[index].decompression_ns.fetch_add(elapsed, Relaxed);
+                if input.try_send(Packet { flow, payload }).is_err() {
                     stats.udp_dropped.fetch_add(1, Relaxed);
                 }
             }
@@ -437,6 +521,7 @@ async fn run_udp(
 fn start_pipe(
     tasks: &mut JoinSet<(u32, Result<()>)>,
     id: u32,
+    config: PipeConfig,
     socket: impl Future<Output = Result<TcpStream>> + Send + 'static,
     output: mpsc::Sender<Message>,
     stats: Arc<Stats>,
@@ -444,7 +529,7 @@ fn start_pipe(
     let (input, receiver) = mpsc::channel(16);
     let abort = tasks.spawn(async move {
         let result = match socket.await {
-            Ok(socket) => forward_socket(id, socket, output, receiver, stats).await,
+            Ok(socket) => forward_socket(id, config, socket, output, receiver, stats).await,
             Err(error) => Err(error),
         };
         (id, result)
@@ -454,31 +539,40 @@ fn start_pipe(
 
 async fn forward_socket(
     id: u32,
+    config: PipeConfig,
     socket: TcpStream,
     output: mpsc::Sender<Message>,
-    mut input: mpsc::Receiver<Option<Vec<u8>>>,
+    mut input: mpsc::Receiver<Option<Payload>>,
     stats: Arc<Stats>,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let (mut reader, mut writer) = socket.into_split();
+    let limit = config.offer.payload_limit();
+    let compression = config.offer.compression();
+    let counts = &stats.mappings[config.mapping];
     let send = async {
-        let mut buffer = [0; CHUNK];
+        let mut buffer = vec![0; limit];
         loop {
             let size = reader.read(&mut buffer).await?;
             if size == 0 {
                 output.send(Message::End(id)).await?;
                 return Ok(());
             }
-            output
-                .send(Message::Data(id, buffer[..size].to_vec()))
-                .await?;
-            stats.sent.fetch_add(size as u64, Relaxed);
+            let (data, elapsed) = Payload::encode(buffer[..size].to_vec(), compression);
+            let encoded = data.encoded_len();
+            let compressed = data.is_compressed();
+            counts.compression_ns.fetch_add(elapsed, Relaxed);
+            output.send(Message::Data(id, data)).await?;
+            stats.transferred(config.mapping, size, encoded, compressed);
         }
     };
     let receive = async {
         while let Some(Some(data)) = input.recv().await {
+            let (data, elapsed) = data.decode(compression, limit)?;
+            ensure!(!data.is_empty(), "TCP 数据块为空");
+            counts.decompression_ns.fetch_add(elapsed, Relaxed);
             writer.write_all(&data).await?;
-            stats.received.fetch_add(data.len() as u64, Relaxed);
+            stats.delivered(config.mapping, data.len());
         }
         writer.shutdown().await?;
         Ok(())
