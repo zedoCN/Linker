@@ -1,3 +1,7 @@
+mod schedule;
+pub(crate) use schedule::Budget;
+pub(crate) use schedule::Policy;
+
 use std::{
     collections::{HashMap, hash_map::Entry},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -21,7 +25,7 @@ use tokio::{
     net::{TcpListener, TcpStream, lookup_host},
     sync::Semaphore,
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, timeout},
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
@@ -416,6 +420,8 @@ fn transport_config(keep_alive: bool) -> TransportConfig {
 pub struct RelayLimits {
     pub connections: usize,
     pub bytes_per_second_per_direction: u32,
+    pub udp_priority: u8,
+    pub udp_max_age: Duration,
 }
 
 impl Default for RelayLimits {
@@ -423,6 +429,8 @@ impl Default for RelayLimits {
         Self {
             connections: 128,
             bytes_per_second_per_direction: 8 * 1024 * 1024,
+            udp_priority: 60,
+            udp_max_age: Duration::from_millis(50),
         }
     }
 }
@@ -483,7 +491,11 @@ async fn run_server(
             continue;
         };
         let routes = Arc::clone(&routes);
-        let bandwidth = limits.bytes_per_second_per_direction.max(1);
+        let bandwidth = Policy {
+            rate: limits.bytes_per_second_per_direction.max(1),
+            priority: limits.udp_priority.min(90),
+            max_age: limits.udp_max_age,
+        };
         tasks.spawn(async move {
             let _permit = permit;
             if let Ok(Ok(access)) = timeout(OPEN_TIMEOUT, incoming.handshake()).await {
@@ -526,7 +538,7 @@ impl Incoming {
     }
 }
 
-async fn handle_connection(access: Access, routes: Routes, bandwidth: u32) {
+async fn handle_connection(access: Access, routes: Routes, bandwidth: Policy) {
     let mut streams = JoinSet::new();
     loop {
         tokio::select! {
@@ -548,7 +560,7 @@ async fn handle_stream(
     mut send: RelayWrite,
     mut recv: RelayRead,
     routes: Routes,
-    bandwidth: u32,
+    bandwidth: Policy,
 ) -> Result<()> {
     let request = timeout(OPEN_TIMEOUT, receive_control(&mut recv)).await??;
     match request {
@@ -592,14 +604,16 @@ async fn handle_stream(
             };
             send_control(&mut target_send, &Reply::Incoming(route, ticket)).await?;
             send_control(&mut send, &Reply::Ready(ticket)).await?;
+            let up = Budget::new(bandwidth);
+            let down = Budget::new(bandwidth);
             tokio::select! {
                 result = async {
                     tokio::try_join!(
-                        forward(recv, target_send, bandwidth),
-                        forward(target_recv, send, bandwidth)
+                        forward(recv, target_send, &up),
+                        forward(target_recv, send, &down)
                     ).map(|_| ())
                 } => result?,
-                result = relay_datagram::forward(source_packets, target_packets, bandwidth) => result?,
+                result = relay_datagram::forward(source_packets, target_packets, &up, &down) => result?,
             }
         }
         Request::Ping => {
@@ -674,25 +688,14 @@ impl Drop for ActiveRoute {
     }
 }
 
-async fn forward(mut recv: RelayRead, mut send: RelayWrite, bandwidth: u32) -> Result<()> {
+async fn forward(mut recv: RelayRead, mut send: RelayWrite, budget: &Budget) -> Result<()> {
     let mut buffer = [0; 8192];
-    let max_chunk = buffer.len().min(bandwidth as usize);
-    let time_for_bytes =
-        |bytes: usize| Duration::from_secs_f64(bytes as f64 / f64::from(bandwidth));
-    let burst = time_for_bytes(max_chunk);
-    let started = Instant::now();
-    let mut next_send = started.checked_sub(burst).unwrap_or(started);
     loop {
-        let size = recv.read(&mut buffer[..max_chunk]).await?;
+        let size = recv.read(&mut buffer[..budget.chunk()]).await?;
         if size == 0 {
             break;
         }
-        let now = Instant::now();
-        // Retain up to one buffer of idle credit. Timer oversleep does not move the schedule.
-        next_send = next_send.max(now.checked_sub(burst).unwrap_or(now)) + time_for_bytes(size);
-        if next_send > now {
-            sleep_until(next_send).await;
-        }
+        budget.reliable(size).await;
         send.write_all(&buffer[..size]).await?;
         send.flush().await?;
     }

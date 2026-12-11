@@ -18,11 +18,11 @@ use tokio::{
     time::{Instant, timeout},
 };
 
-use crate::relay::{RelayRead, RelayWrite};
+use crate::relay::{Budget, RelayRead, RelayWrite};
 
 const QUEUE: usize = 16;
 const ID_LEN: usize = 16;
-const MAX_FRAME: usize = crate::mapping::MAX_UDP_PAYLOAD as usize
+pub(crate) const MAX_FRAME: usize = crate::mapping::MAX_UDP_PAYLOAD as usize
     + ID_LEN
     + crate::udp_crypto::OVERHEAD
     + crate::codec::UDP_RAW_HEADER;
@@ -31,8 +31,13 @@ const IO_TIMEOUT: Duration = Duration::from_secs(3);
 type Id = [u8; ID_LEN];
 type Routes = Arc<Mutex<HashMap<Id, Route>>>;
 
+struct Queued {
+    payload: Bytes,
+    arrival: Instant,
+}
+
 struct Route {
-    send: mpsc::Sender<Bytes>,
+    send: mpsc::Sender<Queued>,
     metrics: Arc<DatagramMetrics>,
 }
 
@@ -196,7 +201,7 @@ pub(crate) struct DatagramCircuit {
     access: DatagramAccess,
     ticket: Ticket,
     pub(crate) metrics: Arc<DatagramMetrics>,
-    receive: mpsc::Receiver<Bytes>,
+    receive: mpsc::Receiver<Queued>,
 }
 
 impl DatagramCircuit {
@@ -237,7 +242,7 @@ impl DatagramCircuit {
     }
 
     pub(crate) async fn recv(&mut self) -> Option<Bytes> {
-        self.receive.recv().await
+        self.receive.recv().await.map(|packet| packet.payload)
     }
 }
 
@@ -263,7 +268,10 @@ fn dispatch(routes: &Routes, frame: Bytes) {
         return;
     };
     if let Some(route) = routes.lock().expect("datagram routes").get(&id)
-        && let Err(mpsc::error::TrySendError::Full(_)) = route.send.try_send(frame.slice(ID_LEN..))
+        && let Err(mpsc::error::TrySendError::Full(_)) = route.send.try_send(Queued {
+            payload: frame.slice(ID_LEN..),
+            arrival: Instant::now(),
+        })
     {
         route.metrics.receive_full.fetch_add(1, Relaxed);
     }
@@ -273,48 +281,56 @@ fn dispatch(routes: &Routes, frame: Bytes) {
 pub(crate) async fn forward(
     mut a: DatagramCircuit,
     mut b: DatagramCircuit,
-    bandwidth: u32,
+    uplink: &Budget,
+    downlink: &Budget,
 ) -> Result<()> {
-    let mut up = Direction::new(&a, &b, bandwidth, "guest_to_host");
-    let mut down = Direction::new(&b, &a, bandwidth, "host_to_guest");
+    let mut up = Direction::new(&a, &b, uplink, "guest_to_host");
+    let mut down = Direction::new(&b, &a, downlink, "host_to_guest");
     loop {
         tokio::select! {
-            packet = a.recv() => up.forward(packet.context("UDP 转发通道结束")?, &b),
-            packet = b.recv() => down.forward(packet.context("UDP 转发通道结束")?, &a),
+            packet = a.receive.recv() => up.forward(packet.context("UDP 转发通道结束")?, &b),
+            packet = b.receive.recv() => down.forward(packet.context("UDP 转发通道结束")?, &a),
         }
     }
 }
 
-struct Direction {
+struct Direction<'a> {
     source: Arc<DatagramMetrics>,
     target: Arc<DatagramMetrics>,
     name: &'static str,
-    quota: Quota,
+    budget: &'a Budget,
+    expired: u64,
     limited: u64,
     oversize: u64,
     unavailable: u64,
 }
 
-impl Direction {
+impl<'a> Direction<'a> {
     fn new(
         source: &DatagramCircuit,
         target: &DatagramCircuit,
-        bandwidth: u32,
+        budget: &'a Budget,
         name: &'static str,
     ) -> Self {
         Self {
             source: Arc::clone(&source.metrics),
             target: Arc::clone(&target.metrics),
             name,
-            quota: Quota::new(bandwidth),
+            budget,
+            expired: 0,
             limited: 0,
             oversize: 0,
             unavailable: 0,
         }
     }
 
-    fn forward(&mut self, payload: Bytes, target: &DatagramCircuit) {
-        if !self.quota.take(payload.len() + ID_LEN) {
+    fn forward(&mut self, packet: Queued, target: &DatagramCircuit) {
+        if packet.arrival.elapsed() > self.budget.max_age() {
+            self.expired += 1;
+            return;
+        }
+        let payload = packet.payload;
+        if !self.budget.datagram(payload.len() + ID_LEN) {
             self.limited += 1;
             return;
         }
@@ -327,47 +343,21 @@ impl Direction {
 }
 
 // The stream half can end first and cancel forward(). Report once, even then.
-impl Drop for Direction {
+impl Drop for Direction<'_> {
     fn drop(&mut self) {
         let rx = self.source.receive_full.load(Relaxed);
         let tx = self.target.send_full.load(Relaxed);
-        if rx | tx | self.limited | self.oversize | self.unavailable != 0 {
+        if rx | tx | self.expired | self.limited | self.oversize | self.unavailable != 0 {
             eprintln!(
-                "udp_drops circuit={} direction={} rx_full={rx} tx_full={tx} limited={} oversize={} unavailable={}",
-                self.source.tag, self.name, self.limited, self.oversize, self.unavailable
+                "udp_drops circuit={} direction={} rx_full={rx} tx_full={tx} limited={} expired={} oversize={} unavailable={}",
+                self.source.tag,
+                self.name,
+                self.limited,
+                self.expired,
+                self.oversize,
+                self.unavailable
             );
         }
-    }
-}
-
-struct Quota {
-    rate: f64,
-    burst: f64,
-    bytes: f64,
-    updated: Instant,
-}
-
-impl Quota {
-    fn new(bandwidth: u32) -> Self {
-        let rate = f64::from(bandwidth);
-        let burst = (rate / 20.0).clamp(MAX_FRAME as f64, 64.0 * 1024.0);
-        Self {
-            rate,
-            burst,
-            bytes: burst,
-            updated: Instant::now(),
-        }
-    }
-
-    fn take(&mut self, size: usize) -> bool {
-        let now = Instant::now();
-        self.bytes = (self.bytes + (now - self.updated).as_secs_f64() * self.rate).min(self.burst);
-        self.updated = now;
-        if self.bytes < size as f64 {
-            return false;
-        }
-        self.bytes -= size as f64;
-        true
     }
 }
 
@@ -395,7 +385,16 @@ mod tests {
     fn distinguishes_queue_pressure_from_size_limit_and_closed_transport() {
         let (a, _rx) = circuit(1);
         let (b, rx) = circuit(1);
-        let mut up = Direction::new(&a, &b, 1, "guest_to_host");
+        let budget = Budget::new(crate::relay::Policy {
+            rate: 1,
+            priority: 0,
+            max_age: Duration::from_secs(1),
+        });
+        let mut up = Direction::new(&a, &b, &budget, "guest_to_host");
+        let queued = |len| Queued {
+            payload: Bytes::from(vec![0; len]),
+            arrival: Instant::now(),
+        };
         assert_eq!(a.metrics.tag, b.metrics.tag);
         assert_ne!(a.metrics.tag, DatagramMetrics::new(&[2; ID_LEN]).tag);
         let routes = &a.access.0.routes;
@@ -403,13 +402,17 @@ mod tests {
             dispatch(routes, Bytes::from_static(&[1; ID_LEN + 1]));
         }
         assert_eq!(a.metrics.receive_full.load(Relaxed), 2);
-        up.forward(Bytes::from_static(&[0; 33]), &b);
-        up.forward(Bytes::from_static(&[0; 32]), &b);
-        up.forward(Bytes::from_static(&[0; 32]), &b);
+        up.forward(queued(33), &b);
+        up.forward(queued(32), &b);
+        up.forward(queued(32), &b);
         drop(rx);
-        up.forward(Bytes::from_static(&[0; 32]), &b);
-        up.quota.bytes = 0.;
-        up.forward(Bytes::from_static(&[0; 32]), &b);
+        up.forward(queued(32), &b);
+        let mut stale = queued(32);
+        stale.arrival -= Duration::from_secs(2);
+        up.forward(stale, &b);
+        assert_eq!(up.expired, 1);
+        while budget.datagram(48) {}
+        up.forward(queued(32), &b);
         assert_eq!((up.limited, up.oversize, up.unavailable), (1, 1, 1));
         assert_eq!(b.metrics.send_full.load(Relaxed), 1);
         assert_eq!(b.metrics.receive_full.load(Relaxed), 0);

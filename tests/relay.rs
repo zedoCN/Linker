@@ -200,6 +200,7 @@ async fn relay_keeps_the_sustained_limit_after_the_initial_burst() -> Result<()>
         let limits = RelayLimits {
             connections: 8,
             bytes_per_second_per_direction: 64 * 1024,
+            ..Default::default()
         };
         let runner = tokio::spawn(serve(endpoint.clone(), limits));
         let address = endpoint.local_addr()?.to_string();
