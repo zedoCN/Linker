@@ -57,6 +57,8 @@
           <label>本机接入策略<select name="policy">
             <option value="auto">自动</option><option value="prefer_udp">优先 UDP</option><option value="tcp_only">仅 TCP</option>
           </select></label>
+          <label>TCP 接入连接数<input name="tcp_links" type="number" min="1" max="4" placeholder="默认 1 条"></label>
+          <p class="field-hint">仅对本机 TCP/TLS 生效。单连接限速时可试 2–4 条，每条占一个中继名额。</p>
           <label>有效期（分钟）<input name="lifetime" type="number" min="1" max="525600" placeholder="留空则在本房间存续时有效"></label>
         </details>
         <button class="primary" type="submit">创建房间</button>
@@ -68,6 +70,8 @@
           <label>本机接入策略<select name="policy">
             <option value="auto">自动</option><option value="prefer_udp">优先 UDP</option><option value="tcp_only">仅 TCP</option>
           </select></label>
+          <label>TCP 接入连接数<input name="tcp_links" type="number" min="1" max="4" placeholder="默认 1 条"></label>
+          <p class="field-hint">仅对本机 TCP/TLS 生效。单连接限速时可试 2–4 条，每条占一个中继名额。</p>
           <label>监听端口<input name="port" placeholder="自动分配" aria-describedby="local-ports-help" autocomplete="off"></label>
           <p class="field-hint" id="local-ports-help">有多个映射时，按映射顺序用逗号分隔。留空位置自动分配。</p>
         </details>
@@ -112,13 +116,14 @@
           <div><dt>QUIC 丢包估计</dt><dd id="wire-lost-packets">未知</dd></div>
         </dl>
         <p class="field-hint" id="wire-note"></p>
+        <p id="quality-note" hidden></p>
         <label class="scope">本机接入策略<select id="room-policy">
           <option value="auto">自动</option><option value="prefer_udp">优先 UDP</option><option value="tcp_only">仅 TCP</option>
         </select></label>
         <p id="member-note" class="field-hint"></p>
         <div class="table-wrap" id="member-table">
           <table>
-            <thead><tr><th scope="col">成员</th><th scope="col">状态</th><th scope="col">端到端 RTT</th><th scope="col">对端到中继 RTT</th><th scope="col">TCP 连接</th><th scope="col" id="udp-column" hidden>本机 UDP</th><th scope="col">本机映射</th><th scope="col" id="member-actions">操作</th></tr></thead>
+            <thead><tr><th scope="col">成员</th><th scope="col">状态</th><th scope="col">端到端 RTT</th><th scope="col">对端到中继 RTT</th><th scope="col">游戏 TCP</th><th scope="col" id="udp-column" hidden>本机 UDP</th><th scope="col">探测与映射</th><th scope="col" id="member-actions">操作</th></tr></thead>
             <tbody id="members"></tbody>
           </table>
         </div>

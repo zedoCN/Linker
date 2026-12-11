@@ -132,7 +132,7 @@ el('host-form').onsubmit = event => {
   const form = new FormData(event.target);
   action(event.submitter, async () => update(await api('/api/host', {
     relay: form.get('relay').trim(), mappings: hostMappings(),
-    lifetime_minutes: Number(form.get('lifetime')) || null, policy: form.get('policy'),
+    lifetime_minutes: Number(form.get('lifetime')) || null, policy: form.get('policy'), tcp_links: Number(form.get('tcp_links')) || null,
   })));
 };
 el('guest-form').onsubmit = event => {
@@ -140,7 +140,7 @@ el('guest-form').onsubmit = event => {
   const form = new FormData(event.target);
   action(event.submitter, async () => {
     update(await api('/api/join', {
-      invite: form.get('invite').trim(), local_ports: localPorts(form.get('port')), policy: form.get('policy'),
+      invite: form.get('invite').trim(), local_ports: localPorts(form.get('port')), policy: form.get('policy'), tcp_links: Number(form.get('tcp_links')) || null,
     }));
     event.target.reset();
   });
@@ -210,7 +210,10 @@ function update(sample) {
   el('host-link').hidden = !host;
   el('invite-controls').hidden = !host;
   renderMappings(room, host);
-  el('relay-path').textContent = pathName(room.link.path);
+  el('relay-path').textContent = pathName(room.link.path) + (room.link.tcp_links ? ' × ' + room.link.tcp_links : '');
+  const quality = qualityNote(room.link.quality);
+  el('quality-note').textContent = quality;
+  el('quality-note').hidden = !quality;
   el('relay-rtt').textContent = milliseconds(room.link.rtt_ms);
   const wire = room.link.wire;
   el('wire-sent').textContent = formatBytes(wire?.sent);
@@ -290,6 +293,29 @@ el('room-policy').onchange = event => action(event.currentTarget, async () => {
 const milliseconds = value => value == null ? '—' : `${value.toFixed(1)} ms`;
 const codecTime = nanoseconds => `${(nanoseconds / 1e6).toFixed(3)} ms`;
 
+function qualityNote({state, window: sample}) {
+  const label = {
+    observing: '自动选路 · 监测中', degraded: '自动选路 · 线路波动',
+    cooling_down: '自动选路 · 等待复测', probing_quic: '自动选路 · 正在复测 QUIC',
+    switching: '正在重建接入',
+  }[state];
+  if (!label) return '';
+  if (!sample || state === 'switching') return label;
+  const loss = sample.loss_percent == null ? '—' : sample.loss_percent.toFixed(2) + '%';
+  return label + '。最近一次 QUIC 采样：RTT 中位数 ' + milliseconds(sample.median_rtt_ms)
+    + ' · 抖动 ' + milliseconds(sample.jitter_ms) + ' · 估计丢包 ' + loss
+    + ' · 超时 ' + sample.probe_timeouts + '/' + (sample.probe_timeouts + sample.probe_samples);
+}
+
+function deliveryNote(probe) {
+  if (!probe.samples) return '端到端可靠探测 · 等待回显';
+  const rates = [50, 100, 200].map(ms => {
+    const ratio = probe['within_' + ms + '_ms'] / probe.samples;
+    return ms + ' ms 内 ' + (ratio * 100).toFixed(1) + '%';
+  });
+  return '端到端可靠探测 · 最近 ' + probe.samples + ' 次（含超时） · ' + rates.join(' · ');
+}
+
 function mappingMetrics(mappings, host) {
   const details = document.createElement('details');
   details.className = 'mapping-metrics';
@@ -303,7 +329,9 @@ function mappingMetrics(mappings, host) {
     item.append(label, document.createElement('div'), document.createElement('small'), document.createElement('small'));
     list.append(item);
   }
-  details.append(summary, list);
+  const delivery = document.createElement('small');
+  delivery.className = 'probe-delivery';
+  details.append(summary, delivery, list);
   return details;
 }
 
@@ -372,6 +400,7 @@ function members(room) {
     }
     const mappings = row.querySelector('.mapping-metrics');
     mappings.hidden = !member.online;
+    mappings.querySelector('.probe-delivery').textContent = deliveryNote(member.counters.probe_delivery);
     for (const [mapping, item] of [...mappings.querySelectorAll('li')].entries()) {
       const counts = member.counters.mappings[mapping];
       const [, traffic, codec, limit] = item.children;
@@ -494,6 +523,9 @@ async function start() {
   const initial = await api('/api/status');
   el('host-form').elements.relay.value = initial.relay;
   el('relay-help').hidden = !!initial.relay;
+  for (const field of document.querySelectorAll('[name=tcp_links]')) {
+    field.placeholder = '默认 ' + initial.tcp_links + ' 条';
+  }
   latest = initial.latest;
   samples = initial.history;
   update(latest);
@@ -513,6 +545,7 @@ function markStale() {
   }
   el('wire-lost-packets').textContent = '未知';
   el('wire-note').textContent = '';
+  el('quality-note').hidden = true;
   el('link-reason').hidden = true;
   el('member-table').hidden = true;
   el('member-note').textContent = '等待本地客户端更新。请确认 Linker 仍在运行。';

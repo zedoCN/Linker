@@ -1,7 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
@@ -77,8 +77,45 @@ async fn write(
     timeout(IO_TIMEOUT, writer.send(&postcard::to_stdvec(message)?)).await?
 }
 
+#[derive(Clone, Serialize)]
+pub struct ProbeDelivery {
+    pub samples: usize,
+    pub within_50_ms: usize,
+    pub within_100_ms: usize,
+    pub within_200_ms: usize,
+}
+
+#[derive(Default)]
+struct ProbeHistory(VecDeque<Option<Duration>>);
+
+impl ProbeHistory {
+    fn record(&mut self, rtt: Option<Duration>) {
+        if self.0.len() == 60 {
+            self.0.pop_front();
+        }
+        self.0.push_back(rtt);
+    }
+
+    fn snapshot(&self) -> ProbeDelivery {
+        let within = |ms| {
+            self.0
+                .iter()
+                .flatten()
+                .filter(|&&d| d <= Duration::from_millis(ms))
+                .count()
+        };
+        ProbeDelivery {
+            samples: self.0.len(),
+            within_50_ms: within(50),
+            within_100_ms: within(100),
+            within_200_ms: within(200),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Stats {
+    probes: Mutex<ProbeHistory>,
     sent: AtomicU64,
     received: AtomicU64,
     rtt_us: AtomicU64,
@@ -98,6 +135,7 @@ pub(crate) struct Stats {
 
 #[derive(Clone, Serialize)]
 pub struct Counters {
+    pub probe_delivery: ProbeDelivery,
     pub sent: u64,
     pub received: u64,
     pub rtt_ms: Option<f64>,
@@ -172,6 +210,7 @@ impl Stats {
         let udp_send_full = metrics.map_or(0, |m| m.send_full.load(Relaxed));
         let udp_receive_full = metrics.map_or(0, |m| m.receive_full.load(Relaxed));
         Counters {
+            probe_delivery: self.probes.lock().expect("probe history").snapshot(),
             sent: self.sent.load(Relaxed),
             received: self.received.load(Relaxed),
             rtt_ms: millis(self.rtt_us.load(Relaxed)),
@@ -324,7 +363,9 @@ async fn run_tcp(
                     }
                     Some(Message::Pong(id)) => {
                         if let Some((expected, started)) = ping && expected == id {
-                            stats.rtt_us.store(micros(started.elapsed()), Relaxed);
+                            let rtt = started.elapsed();
+                            stats.probes.lock().expect("probe history").record(Some(rtt));
+                            stats.rtt_us.store(micros(rtt), Relaxed);
                             ping = None;
                         }
                     }
@@ -382,15 +423,17 @@ async fn run_tcp(
                     if started.elapsed() < Duration::from_secs(3) {
                         continue;
                     }
+                    stats.probes.lock().expect("probe history").record(None);
                     stats.rtt_us.store(0, Relaxed);
                     stats.remote_received.store(0, Relaxed);
                     stats.remote_relay_rtt_us.store(0, Relaxed);
                     stats.remote_relay_path.store(0, Relaxed);
                 }
+                let started = Instant::now();
                 write(&mut writer, &Message::Ping {
                     id: next_ping, relay_rtt_us: link.rtt().as_micros() as u64, relay_path: link.path(), received: stats.received.load(Relaxed)
                 }).await?;
-                ping = Some((next_ping, Instant::now()));
+                ping = Some((next_ping, started));
                 next_ping = next_ping.wrapping_add(1);
             }
         }
@@ -592,4 +635,32 @@ async fn forward_socket(
         Ok(())
     };
     tokio::try_join!(send, receive).map(|_: ((), ())| ())
+}
+
+#[test]
+fn probe_deadlines_include_timeouts_and_evict_old_samples() {
+    let mut history = ProbeHistory::default();
+    assert_eq!(history.snapshot().samples, 0);
+    for ms in [50, 100, 200, 201] {
+        history.record(Some(Duration::from_millis(ms)));
+    }
+    history.record(None);
+    let result = history.snapshot();
+    assert_eq!(result.samples, 5);
+    assert_eq!(
+        (
+            result.within_50_ms,
+            result.within_100_ms,
+            result.within_200_ms
+        ),
+        (1, 2, 3)
+    );
+    for _ in 0..56 {
+        history.record(None);
+    }
+    let result = history.snapshot();
+    assert_eq!(
+        (result.samples, result.within_50_ms, result.within_200_ms),
+        (60, 0, 2)
+    );
 }

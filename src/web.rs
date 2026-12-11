@@ -215,6 +215,7 @@ async fn status(State(app): State<Arc<App>>) -> Response {
     let session = app.session.lock().await;
     Json(serde_json::json!({
         "relay": app.default_relay,
+        "tcp_links": app.options.tcp_links.unwrap_or(1),
         "latest": session.sample(),
         "history": session.history,
     }))
@@ -298,6 +299,7 @@ impl Session {
 
 #[derive(Deserialize)]
 struct HostRequest {
+    tcp_links: Option<u8>,
     relay: String,
     target: Option<SocketAddr>,
     mappings: Option<Vec<HostMapping>>,
@@ -308,6 +310,7 @@ struct HostRequest {
 
 #[derive(Deserialize)]
 struct JoinRequest {
+    tcp_links: Option<u8>,
     invite: String,
     local_port: Option<u16>,
     local_ports: Option<Vec<u16>>,
@@ -341,6 +344,7 @@ async fn host(State(app): State<Arc<App>>, Json(body): Json<HostRequest>) -> Web
             .map(|minutes| Duration::from_secs(u64::from(minutes) * 60)),
         RelayOptions {
             policy: body.policy,
+            tcp_links: body.tcp_links.or(app.options.tcp_links),
             ..app.options.clone()
         },
     )
@@ -363,6 +367,7 @@ async fn join(State(app): State<Arc<App>>, Json(body): Json<JoinRequest>) -> Web
         &local_ports,
         RelayOptions {
             policy: body.policy,
+            tcp_links: body.tcp_links.or(app.options.tcp_links),
             ..app.options.clone()
         },
     )
