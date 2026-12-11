@@ -7,6 +7,7 @@ Requires Python 3.9+ and openssl. Use --bin-dir to compare previous builds.
 
 import argparse
 import asyncio
+import errno
 from collections import deque
 import http.client
 import importlib.util
@@ -32,6 +33,7 @@ TCP_STREAM_ID = struct.Struct("!I")
 TCP_HEADER = struct.Struct("!IQ")
 TCP_BODY = random.Random(0).randbytes(TCP_BLOCK_BYTES - TCP_HEADER.size)
 TCP_IN_FLIGHT = 8
+INTERACTIVE_ID = 0xFFFFFFFF
 ADDRESS = re.compile(r"127\.0\.0\.1:[0-9]+")
 DRAIN_SECONDS = 0.8
 
@@ -144,6 +146,11 @@ class Echo:
         clock = asyncio.get_running_loop().time
         try:
             prefix = await reader.readexactly(TCP_STREAM_ID.size)
+            if prefix == TCP_STREAM_ID.pack(INTERACTIVE_ID):
+                while data := await reader.read(4096):
+                    writer.write(data)
+                    await writer.drain()
+                return
             verifier = TcpVerifier(TCP_STREAM_ID.unpack(prefix)[0])
             data = prefix
             while data:
@@ -246,12 +253,60 @@ def endpoint(address):
     return host, int(port)
 
 
-async def measure(args, room, echo):
+async def interaction(address, start, end):
+    """Independent fixed-rate 64-byte messages, even while earlier replies are late."""
+    reader, writer = await asyncio.open_connection(*address)
+    writer.write(TCP_STREAM_ID.pack(INTERACTIVE_ID))
+    await writer.drain()
+    clock = asyncio.get_running_loop().time
+    sent, delays = [], []
+
+    async def receive():
+        while True:
+            data = await reader.readexactly(64)
+            index = len(delays)
+            if index >= len(sent) or data != index.to_bytes(64, "big"):
+                raise RuntimeError("interactive TCP response mismatch")
+            delays.append((clock() - sent[index]) * 1000)
+
+    reader_task = asyncio.create_task(receive())
+    try:
+        due = start
+        while due < end:
+            await asyncio.sleep(max(0, due - clock()))
+            if clock() >= end:
+                break
+            writer.write(len(sent).to_bytes(64, "big"))
+            sent.append(clock())
+            await writer.drain()
+            due = max(due + 0.05, clock())
+        done, _ = await asyncio.wait([reader_task], timeout=max(0, end + DRAIN_SECONDS - clock()))
+        if done:
+            await reader_task
+    finally:
+        reader_task.cancel()
+        await asyncio.gather(reader_task, return_exceptions=True)
+        writer.close()
+        await writer.wait_closed()
+    if not sent:
+        raise RuntimeError("no interactive messages sent")
+    return {
+        "sent": len(sent), "echoed": len(delays),
+        "rtt_p95_ms": udp_load.percentile(sorted(delays), 0.95),
+        "delivery_within_ms": udp_load.deadline_delivery(delays, len(sent)),
+    }
+
+
+async def measure(args, room, echo, limiter):
     loop = asyncio.get_running_loop()
     echo.start = loop.time() + args.warmup_seconds + 0.1
     echo.end = echo.start + args.seconds
     mappings = {next(iter(m["offer"])): endpoint(m["address"]) for m in room["mappings"]}
     jobs = {}
+    if args.lane_step_kib:
+        limiter.step = (echo.start + args.seconds / 2, args.lane_step_kib * 1024)
+    if args.interaction:
+        jobs["interaction"] = asyncio.create_task(interaction(mappings["tcp"], echo.start, echo.end))
     if args.load != "udp":
         jobs["tcp"] = asyncio.gather(
             *(tcp_load(mappings["tcp"], i, echo.start, echo.end) for i in range(args.streams))
@@ -301,6 +356,7 @@ class LaneLimit(asyncio.DatagramProtocol):
     def __init__(self, relay, kib):
         self.relay = endpoint(relay)
         self.rate = kib * 1024
+        self.step = None
         self.host = None
         self.lanes = []
         self.tasks = set()
@@ -330,12 +386,18 @@ class LaneLimit(asyncio.DatagramProtocol):
         due = clock()
         while data := await reader.read(4096):
             # At most 1 ms of idle credit. No shared bucket between lanes or directions.
-            due = max(clock() - 0.001, due) + len(data) / self.rate
+            rate = self.step[1] if self.step and clock() >= self.step[0] else self.rate
+            due = max(clock() - 0.001, due) + len(data) / rate
             await asyncio.sleep(max(0, due - clock()))
             writer.write(data)
             await writer.drain()
             counts[index] += len(data)
-        writer.write_eof()
+        try:
+            writer.write_eof()
+        except OSError as error:
+            # The other pump may have completed shutdown after our read EOF.
+            if error.errno != errno.ENOTCONN:
+                raise
 
     async def bridge(self, incoming, client):
         task = asyncio.current_task()
@@ -411,7 +473,11 @@ async def run_path(args, path):
                 invite = (await asyncio.to_thread(host.request, "/api/invite"))["invite"]
                 guest_path = "tcp" if path == "mixed" else "quic"
                 joined = await asyncio.to_thread(guest.request, "/api/join", {
-                    "invite": invite, "uplink_kib": args.uplink_kib, "policy": "tcp_only" if path == "mixed" else "prefer_udp",
+                    "invite": invite, "uplink_kib": args.uplink_kib,
+                    "policy": "tcp_only" if path == "mixed" else "prefer_udp",
+                    "adaptive": {"start_kib": args.auto_start_kib, "target_ms": args.queue_target_ms}
+                    if args.auto_start_kib else None,
+                    "interactive_bytes": args.interactive_bytes, "udp_priority": args.guest_udp_priority,
                 })
                 async def snapshot():
                     return await asyncio.gather(
@@ -421,20 +487,39 @@ async def run_path(args, path):
                 before = await snapshot()
                 if before[0][1:] != before[1][1:] or not before[0][2]:
                     raise RuntimeError("the two clients did not report the same room member")
-                results = await measure(args, joined["room"], echo)
+                results = await measure(args, joined["room"], echo, limiter)
                 if limiter:
                     if len(limiter.lanes) != (args.tcp_links or 1) or not all(
                         min(lane) > 0 for lane in limiter.lanes
                     ):
                         raise RuntimeError("unexpected number of active TCP/TLS sockets")
                     results["lane_limit_KiBps"] = args.lane_kib
+                    results["lane_midpoint_KiBps"] = args.lane_step_kib
                     results["lane_bytes_including_setup_and_drain"] = limiter.lanes
                 status = await asyncio.to_thread(guest.request, "/api/status")
                 current = status["latest"]["room"]
                 if current is None:
                     raise RuntimeError("guest lost room during measurement")
                 counters = current["members"][0]["counters"]
-                if args.uplink_kib and counters.get("uplink_kib") != args.uplink_kib:
+                if args.interactive_bytes or args.auto_start_kib or args.guest_udp_priority != 60:
+                    config = current.get("traffic", {})
+                    if (config.get("interactive_bytes") != args.interactive_bytes
+                            or config.get("udp_priority") != args.guest_udp_priority
+                            or bool(config.get("adaptive")) != bool(args.auto_start_kib)):
+                        raise RuntimeError("guest did not accept the requested traffic policy")
+                if args.interaction:
+                    results["interaction"]["promoted_blocks"] = counters.get("promoted")
+                if args.auto_start_kib:
+                    trace = []
+                    for sample in status["history"]:
+                        if sample["room"] and sample["room"]["members"]:
+                            stats = sample["room"]["members"][0]["counters"]
+                            if stats.get("feedback"):
+                                trace.append({"rate_kib": stats["uplink_kib"], **stats["feedback"]})
+                    if not trace:
+                        raise RuntimeError("no adaptive samples recorded")
+                    results["adaptive_samples"] = trace
+                if args.uplink_kib and not args.auto_start_kib and counters.get("uplink_kib") != args.uplink_kib:
                     raise RuntimeError("guest did not apply the requested upload budget")
                 if path == "mixed" and args.tcp_links and current["link"].get("tcp_links") != args.tcp_links:
                     raise RuntimeError("guest did not use the requested number of TCP/TLS sockets")
@@ -451,6 +536,7 @@ async def run_path(args, path):
                     "tcp_links_requested": args.tcp_links if path == "mixed" else None,
                     "udp_priority_requested_percent": args.udp_priority,
                     "guest_uplink_KiBps": args.uplink_kib,
+                    "guest_traffic": current.get("traffic"),
                     **results,
                 }
         finally:
@@ -488,6 +574,12 @@ def main():
     parser.add_argument("--lane-kib", type=int, default=0,
                         help="pace each physical TLS socket per direction in KiB/s (mixed only)")
     parser.add_argument("--uplink-kib", type=int, help="pace guest game uploads before transport")
+    parser.add_argument("--lane-step-kib", type=int, help="change per-lane rate halfway through measurement")
+    parser.add_argument("--interaction", action="store_true", help="add a 20 Hz TCP echo flow of 64-byte messages")
+    parser.add_argument("--interactive-bytes", type=int, default=0, help="guest TCP priority threshold")
+    parser.add_argument("--auto-start-kib", type=int, help="enable adaptive rate with this starting budget")
+    parser.add_argument("--queue-target-ms", type=int, default=35)
+    parser.add_argument("--guest-udp-priority", type=int, default=60)
     parser.add_argument("--udp-priority", type=int, help="relay UDP priority percentage")
     args = parser.parse_args()
     args.bin_dir = args.bin_dir.resolve()
@@ -500,6 +592,10 @@ def main():
         and udp_load.HEADER.size <= args.size <= 8192
         and args.seconds * args.pps * args.sources * args.size <= udp_load.MAX_BYTES
         and (args.uplink_kib is None or 32 <= args.uplink_kib <= 4194303)
+        and (args.lane_step_kib is None or (args.lane_kib and 32 <= args.lane_step_kib <= 65536))
+        and (args.auto_start_kib is None or 32 <= args.auto_start_kib <= (args.uplink_kib or 8192))
+        and 5 <= args.queue_target_ms <= 500 and 0 <= args.interactive_bytes <= 2048
+        and 0 <= args.guest_udp_priority <= 90
         and (args.udp_priority is None or 0 <= args.udp_priority <= 90)
     ):
         parser.error("invalid settings or per-run UDP payload exceeds 64 MiB")
