@@ -9,7 +9,9 @@ import random
 import secrets
 import struct
 
-HEADER = struct.Struct("!8sII")
+# Match the LKUP tag parsed by udp-probe serve.
+MAGIC = b"LKUP"
+HEADER = struct.Struct("!4s8sII")
 MAX_BYTES = 64 * 1024 * 1024
 
 
@@ -31,16 +33,17 @@ class Source(asyncio.DatagramProtocol):
         self.transport = transport
 
     def packet(self, sequence):
-        return HEADER.pack(self.marker, self.index, sequence) + self.pattern
+        return HEADER.pack(MAGIC, self.marker, self.index, sequence) + self.pattern
 
     def datagram_received(self, data, _address):
         arrived = asyncio.get_running_loop().time()
         if len(data) < HEADER.size:
             self.mismatches += 1
             return
-        marker, source, sequence = HEADER.unpack_from(data)
+        magic, marker, source, sequence = HEADER.unpack_from(data)
         if (
-            marker != self.marker
+            magic != MAGIC
+            or marker != self.marker
             or source != self.index
             or sequence >= len(self.sent)
             or data != self.packet(sequence)
