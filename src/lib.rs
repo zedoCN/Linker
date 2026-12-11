@@ -1,6 +1,7 @@
 mod codec;
 pub mod identity;
 pub mod mapping;
+mod quality;
 pub mod relay;
 mod relay_datagram;
 mod relay_mux;

@@ -13,7 +13,11 @@ use subtle::ConstantTimeEq;
 use tokio::{
     sync::{oneshot, watch},
     task::JoinSet,
-    time::{Instant, sleep, timeout},
+    time::{Instant, MissedTickBehavior, interval, sleep, sleep_until, timeout},
+};
+
+pub use crate::quality::{
+    LinkQualityCause, LinkQualitySnapshot, LinkQualityState, LinkQualityWindow,
 };
 
 use crate::{
@@ -21,6 +25,7 @@ use crate::{
     mapping::{
         HostMapping, LocalMapping, LocalMappingView, MAX_MAPPINGS, MappingOffer, RoomMappings,
     },
+    quality::{PROBE_INTERVAL, ProbeWindow, QUIC_COOLDOWN, REQUIRED_WINDOWS},
     relay::{Registration, RelayLink, RelayPath, RouteId, WireCounters},
     relay_datagram::DatagramCircuit,
     relay_tls::ClientCredentials,
@@ -58,27 +63,71 @@ pub struct LinkSnapshot {
     pub policy: RelayPolicy,
     pub wire: Option<WireCounters>,
     pub wire_epoch: Option<u64>,
+    pub quality: LinkQualitySnapshot,
     pub tcp_links: Option<u8>,
 }
 
-type ActiveLink = (Option<Arc<RelayLink>>, Option<&'static str>);
-type LinkState = Arc<Mutex<ActiveLink>>;
+struct LinkStatus {
+    active: Option<Arc<RelayLink>>,
+    reason: Option<&'static str>,
+    quality: LinkQualitySnapshot,
+}
+
+type LinkState = Arc<Mutex<LinkStatus>>;
+
+fn quality_state(policy: RelayPolicy, path: RelayPath) -> LinkQualityState {
+    match (policy, path) {
+        (RelayPolicy::Auto, RelayPath::Quic) => LinkQualityState::Observing,
+        (RelayPolicy::Auto, RelayPath::Tcp) => LinkQualityState::CoolingDown,
+        _ => LinkQualityState::Disabled,
+    }
+}
+
+fn start_link(
+    relay: &Arc<RelayLink>,
+    reason: Option<&'static str>,
+    policy: RelayPolicy,
+) -> LinkState {
+    Arc::new(Mutex::new(LinkStatus {
+        active: Some(Arc::clone(relay)),
+        reason,
+        quality: LinkQualitySnapshot {
+            state: quality_state(policy, relay.path()),
+            ..LinkQualitySnapshot::default()
+        },
+    }))
+}
+
+fn show_link(
+    state: &LinkState,
+    relay: Option<&Arc<RelayLink>>,
+    reason: &'static str,
+    quality: LinkQualityState,
+) {
+    let mut state = state.lock().expect("room link");
+    state.active = relay.cloned();
+    state.reason = Some(reason);
+    state.quality.state = quality;
+    state.quality.probes = 0;
+    state.quality.consecutive_windows = 0;
+}
 
 fn link_snapshot(state: &LinkState, policy: RelayPolicy) -> LinkSnapshot {
     let state = state.lock().expect("room link");
     LinkSnapshot {
-        path: state.0.as_ref().map(|link| link.path()),
+        path: state.active.as_ref().map(|link| link.path()),
         rtt_ms: state
-            .0
+            .active
             .as_ref()
             .map(|link| link.rtt())
             .filter(|rtt| !rtt.is_zero())
             .map(|rtt| rtt.as_secs_f64() * 1000.0),
-        reason: state.1,
+        reason: state.reason,
         policy,
-        wire: state.0.as_ref().map(|link| link.wire_counters()),
-        wire_epoch: state.0.as_ref().map(|link| link.wire_epoch()),
-        tcp_links: state.0.as_ref().and_then(|link| link.tcp_links()),
+        wire: state.active.as_ref().map(|link| link.wire_counters()),
+        wire_epoch: state.active.as_ref().map(|link| link.wire_epoch()),
+        quality: state.quality,
+        tcp_links: state.active.as_ref().and_then(|link| link.tcp_links()),
     }
 }
 
@@ -114,55 +163,241 @@ async fn initial_link(
     Ok((link, reason))
 }
 
-type Switch = (RelayPath, &'static str);
+enum Switch {
+    Rejoin,
+    Dial(RelayPath),
+    Prepared(Arc<RelayLink>),
+}
 
-async fn watch_link(link: &RelayLink, policy: &mut watch::Receiver<RelayPolicy>) -> Switch {
-    let mut misses = 0;
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+struct LinkMonitor {
+    quic_baseline_ms: Option<f64>,
+    retry_quic_at: Instant,
+}
+
+impl LinkMonitor {
+    fn new() -> Self {
+        Self {
+            quic_baseline_ms: None,
+            retry_quic_at: Instant::now() + QUIC_COOLDOWN,
+        }
+    }
+
+    fn switched(&mut self, previous: &RelayLink, next: &RelayLink) {
+        if previous.wire_epoch() != next.wire_epoch() {
+            self.retry_quic_at = Instant::now() + QUIC_COOLDOWN;
+        }
+    }
+}
+
+async fn watch_link(
+    link: &RelayLink,
+    policy: &mut watch::Receiver<RelayPolicy>,
+    state: &LinkState,
+    address: &str,
+    options: &RelayOptions,
+    monitor: &mut LinkMonitor,
+) -> (Switch, &'static str) {
     loop {
+        let selected = *policy.borrow_and_update();
+        if selected == RelayPolicy::TcpOnly && link.path() == RelayPath::Quic {
+            return (Switch::Dial(RelayPath::Tcp), "手动切换到仅 TCP");
+        }
+        let baseline = monitor.quic_baseline_ms;
+        state.lock().expect("room link").quality.state = quality_state(selected, link.path());
         tokio::select! {
-            _ = tick.tick() => {
-                if link.probe().await.is_ok() {
-                    misses = 0;
-                } else {
-                    misses += 1;
-                    if misses == 2 {
-                        return (RelayPath::Tcp, "线路探测超时");
-                    }
-                }
-            }
+            biased;
             changed = policy.changed() => {
                 if changed.is_err() {
-                    return (link.path(), "客户端关闭");
+                    return (Switch::Rejoin, "客户端关闭");
                 }
-                let selected = *policy.borrow_and_update();
-                match (selected, link.path()) {
-                    (RelayPolicy::TcpOnly, RelayPath::Quic) => return (RelayPath::Tcp, "手动切换到仅 TCP"),
-                    (RelayPolicy::Auto | RelayPolicy::PreferUdp, RelayPath::Tcp) => return (RelayPath::Quic, "手动恢复 UDP 优先"),
-                    _ => {}
+                if *policy.borrow() == RelayPolicy::PreferUdp && link.path() == RelayPath::Tcp {
+                    return (Switch::Dial(RelayPath::Quic), "手动恢复 UDP 优先");
                 }
+            }
+            result = watch_active_link(link, selected, state, address, options, &mut monitor.quic_baseline_ms) => {
+                return result;
+            }
+            result = watch_quic_recovery(link, state, address, options, baseline, &mut monitor.retry_quic_at),
+                if selected == RelayPolicy::Auto && link.path() == RelayPath::Tcp => {
+                return result;
             }
         }
     }
+}
+
+async fn watch_active_link(
+    link: &RelayLink,
+    policy: RelayPolicy,
+    state: &LinkState,
+    address: &str,
+    options: &RelayOptions,
+    baseline_ms: &mut Option<f64>,
+) -> (Switch, &'static str) {
+    let observe = policy == RelayPolicy::Auto && link.path() == RelayPath::Quic;
+    let mut misses = 0;
+    let mut bad_windows = 0;
+    let mut tick = interval(PROBE_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut window = ProbeWindow::new(link.wire_counters());
+    loop {
+        tick.tick().await;
+        let rtt = link.probe().await.is_ok().then(|| link.rtt());
+        if rtt.is_some() {
+            misses = 0;
+        } else {
+            misses += 1;
+            if misses == 2 {
+                return (Switch::Dial(RelayPath::Tcp), "线路探测超时");
+            }
+        }
+        if !observe {
+            continue;
+        }
+        let complete = window.record(rtt);
+        state.lock().expect("room link").quality.probes = window.probes;
+        if !complete {
+            continue;
+        }
+        let counters = link.wire_counters();
+        let mut last = std::mem::replace(&mut window, ProbeWindow::new(counters)).finish(counters);
+        last.classify(*baseline_ms);
+        if last.cause.is_some() {
+            bad_windows += 1;
+        } else {
+            bad_windows = 0;
+            if last.probe_timeouts == 0
+                && let Some(rtt) = last.median_rtt_ms
+            {
+                *baseline_ms = Some(baseline_ms.map_or(rtt, |baseline| baseline.min(rtt)));
+            }
+        }
+        let quality = if bad_windows == 0 {
+            LinkQualityState::Observing
+        } else {
+            LinkQualityState::Degraded
+        };
+        state.lock().expect("room link").quality = LinkQualitySnapshot {
+            state: quality,
+            probes: 0,
+            consecutive_windows: bad_windows,
+            window: Some(last),
+        };
+        if bad_windows >= REQUIRED_WINDOWS
+            && let Some(cause) = last.cause
+        {
+            let next = timeout(Duration::from_millis(1400), async {
+                let next = dial(address, options, RelayPath::Tcp).await?;
+                next.probe().await?;
+                Ok::<_, anyhow::Error>(next)
+            })
+            .await;
+            if let Ok(Ok(next)) = next {
+                return (Switch::Prepared(next), cause.fallback_reason());
+            }
+            // Keep the current access usable and collect new evidence before retrying TCP.
+            bad_windows = 0;
+            state.lock().expect("room link").reason = Some("TCP/TLS 备用线路不可用，继续使用 QUIC");
+        }
+    }
+}
+
+async fn watch_quic_recovery(
+    active: &RelayLink,
+    state: &LinkState,
+    address: &str,
+    options: &RelayOptions,
+    baseline_ms: Option<f64>,
+    retry_at: &mut Instant,
+) -> (Switch, &'static str) {
+    loop {
+        sleep_until(*retry_at).await;
+        *retry_at = Instant::now() + QUIC_COOLDOWN;
+        state.lock().expect("room link").quality.state = LinkQualityState::ProbingQuic;
+        if let Ok(Ok(candidate)) = timeout(
+            Duration::from_millis(1400),
+            dial(address, options, RelayPath::Quic),
+        )
+        .await
+        {
+            let reference = baseline_ms.unwrap_or(active.rtt().as_micros() as f64 / 1000.0);
+            if check_quic_candidate(&candidate, state, reference).await {
+                return (
+                    Switch::Prepared(candidate),
+                    "QUIC 探测已持续稳定，已恢复 QUIC",
+                );
+            }
+        }
+        let mut link = state.lock().expect("room link");
+        link.quality.state = LinkQualityState::CoolingDown;
+        link.quality.probes = 0;
+        link.quality.consecutive_windows = 0;
+        *retry_at = Instant::now() + QUIC_COOLDOWN;
+    }
+}
+
+async fn check_quic_candidate(link: &RelayLink, state: &LinkState, baseline_ms: f64) -> bool {
+    let mut tick = interval(PROBE_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut window = ProbeWindow::new(link.wire_counters());
+    for consecutive_windows in 1..=REQUIRED_WINDOWS {
+        loop {
+            tick.tick().await;
+            let rtt = link.probe().await.is_ok().then(|| link.rtt());
+            let complete = window.record(rtt);
+            state.lock().expect("room link").quality.probes = window.probes;
+            if complete || rtt.is_none() {
+                break;
+            }
+        }
+        let counters = link.wire_counters();
+        let mut last = std::mem::replace(&mut window, ProbeWindow::new(counters)).finish(counters);
+        last.classify(Some(baseline_ms));
+        state.lock().expect("room link").quality.window = Some(last);
+        if !last.healthy_for_recovery(baseline_ms) {
+            return false;
+        }
+        state.lock().expect("room link").quality.consecutive_windows = consecutive_windows;
+    }
+    true
 }
 
 async fn switch_link(
     address: &str,
     options: &RelayOptions,
     policy: &mut watch::Receiver<RelayPolicy>,
-    path: RelayPath,
+    current: &Arc<RelayLink>,
+    target: Switch,
 ) -> Result<Arc<RelayLink>> {
-    let selected = *policy.borrow_and_update();
-    if path == RelayPath::Quic
-        && selected != RelayPolicy::TcpOnly
-        && let Ok(Ok(link)) = timeout(
-            Duration::from_millis(1100),
-            dial(address, options, RelayPath::Quic),
-        )
-        .await
-    {
-        return Ok(link);
+    let accepts = |link: &RelayLink| {
+        link.path() == RelayPath::Tcp || *policy.borrow() != RelayPolicy::TcpOnly
+    };
+    match target {
+        Switch::Rejoin if accepts(current) => return Ok(Arc::clone(current)),
+        Switch::Prepared(link) if accepts(&link) => return Ok(link),
+        Switch::Dial(RelayPath::Quic) => {
+            let dial = timeout(
+                Duration::from_millis(1100),
+                dial(address, options, RelayPath::Quic),
+            );
+            tokio::pin!(dial);
+            while *policy.borrow_and_update() != RelayPolicy::TcpOnly {
+                tokio::select! {
+                    biased;
+                    changed = policy.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    result = &mut dial => {
+                        if let Ok(Ok(link)) = result {
+                            return Ok(link);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
     }
     dial(address, options, RelayPath::Tcp).await
 }
@@ -286,7 +521,7 @@ impl RoomHost {
             next_id: 1,
         };
         let members = Arc::new(Mutex::new(table));
-        let link = Arc::new(Mutex::new((Some(Arc::clone(&relay)), reason)));
+        let link = start_link(&relay, reason, options.policy);
         let (policy, receiver) = watch::channel(options.policy);
         let runner = tokio::spawn(host_session(
             HostSession {
@@ -386,7 +621,7 @@ impl RoomHost {
         self.link
             .lock()
             .expect("room link")
-            .0
+            .active
             .as_ref()
             .map_or(Duration::ZERO, |relay| relay.rtt())
     }
@@ -400,7 +635,7 @@ impl RoomHost {
     }
 
     pub fn online(&self) -> bool {
-        !self.task.0.is_finished() && self.link.lock().expect("room link").0.is_some()
+        !self.task.0.is_finished() && self.link.lock().expect("room link").active.is_some()
     }
 }
 
@@ -420,25 +655,44 @@ async fn host_session(
     mut registration: Registration,
     mut policy: watch::Receiver<RelayPolicy>,
 ) {
+    let mut monitor = LinkMonitor::new();
     loop {
         let (target, reason) = tokio::select! {
-            result = watch_link(&relay, &mut policy) => result,
-            () = accept_guests(&session, &relay, &registration) => (RelayPath::Tcp, "中继接入中断"),
+            result = watch_link(&relay, &mut policy, &session.link, &session.address, &session.options, &mut monitor) => result,
+            () = accept_guests(&session, &relay, &registration) => (Switch::Dial(RelayPath::Tcp), "中继接入中断"),
         };
-        *session.link.lock().expect("room link") = (None, Some(reason));
+        show_link(&session.link, None, reason, LinkQualityState::Switching);
         let resumed = timeout(Duration::from_secs(4), async {
-            let next = switch_link(&session.address, &session.options, &mut policy, target).await?;
+            let next = switch_link(
+                &session.address,
+                &session.options,
+                &mut policy,
+                &relay,
+                target,
+            )
+            .await?;
             let next_registration = next.resume(&registration).await?;
             Ok::<_, anyhow::Error>((next, next_registration))
         })
         .await;
         let Ok(Ok((next, next_registration))) = resumed else {
-            *session.link.lock().expect("room link") = (None, Some("未能恢复中继路由"));
+            show_link(
+                &session.link,
+                None,
+                "未能恢复中继路由",
+                LinkQualityState::Disabled,
+            );
             return;
         };
+        monitor.switched(&relay, &next);
         relay = next;
         registration = next_registration;
-        *session.link.lock().expect("room link") = (Some(Arc::clone(&relay)), Some(reason));
+        show_link(
+            &session.link,
+            Some(&relay),
+            reason,
+            quality_state(*policy.borrow(), relay.path()),
+        );
     }
 }
 
@@ -629,7 +883,7 @@ impl RoomGuest {
             .collect::<Result<_>>()?;
         let id = joined.id;
         let stats = Arc::new(Mutex::new(Arc::new(Stats::default())));
-        let link = Arc::new(Mutex::new((Some(Arc::clone(&relay)), reason)));
+        let link = start_link(&relay, reason, options.policy);
         let (policy, receiver) = watch::channel(options.policy);
         let task = tokio::spawn(guest_session(
             GuestSession {
@@ -667,7 +921,8 @@ impl RoomGuest {
     pub fn snapshot(&self) -> MemberSnapshot {
         MemberSnapshot {
             id: self.id,
-            online: !self.task.0.is_finished() && self.link.lock().expect("room link").0.is_some(),
+            online: !self.task.0.is_finished()
+                && self.link.lock().expect("room link").active.is_some(),
             counters: self.stats.lock().expect("guest counters").snapshot(),
         }
     }
@@ -676,7 +931,7 @@ impl RoomGuest {
         self.link
             .lock()
             .expect("room link")
-            .0
+            .active
             .as_ref()
             .map_or(Duration::ZERO, |relay| relay.rtt())
     }
@@ -811,26 +1066,30 @@ async fn guest_session(
     mut joined: Joined,
     mut policy: watch::Receiver<RelayPolicy>,
 ) {
+    let mut monitor = LinkMonitor::new();
     loop {
         let stats = Arc::clone(&session.stats.lock().expect("guest counters"));
-        let (path, reason) = tokio::select! {
-            (path, reason) = watch_link(&relay, &mut policy) => (Some(path), reason),
+        let (target, reason) = tokio::select! {
+            result = watch_link(&relay, &mut policy, &session.link, &session.invite.relay, &session.options, &mut monitor) => result,
             _ = tunnel::run(joined.channel, RoomMappings::Guest(Arc::clone(&session.mappings)), Arc::clone(&relay), stats, joined.datagrams, joined.crypto) => {
-                if relay.probe().await.is_ok() {
-                    (None, "房间连接中断，尝试重新接入")
+                let accepts_current = relay.path() == RelayPath::Tcp || *policy.borrow() != RelayPolicy::TcpOnly;
+                if accepts_current && relay.probe().await.is_ok() {
+                    (Switch::Rejoin, "房间连接中断，尝试重新接入")
                 } else {
-                    (Some(RelayPath::Tcp), "中继接入中断")
+                    (Switch::Dial(RelayPath::Tcp), "中继接入中断")
                 }
             }
         };
-        *session.link.lock().expect("room link") = (None, Some(reason));
+        show_link(&session.link, None, reason, LinkQualityState::Switching);
         let resumed = timeout(Duration::from_secs(3), async {
-            let next = match path {
-                Some(path) => {
-                    switch_link(&session.invite.relay, &session.options, &mut policy, path).await?
-                }
-                None => Arc::clone(&relay),
-            };
+            let next = switch_link(
+                &session.invite.relay,
+                &session.options,
+                &mut policy,
+                &relay,
+                target,
+            )
+            .await?;
             loop {
                 let attempt = enter_room(
                     &next,
@@ -852,17 +1111,33 @@ async fn guest_session(
         let (next, next_channel) = match resumed {
             Ok(Ok(active)) => active,
             Ok(Err(error)) if error.is::<AdmissionDenied>() => {
-                *session.link.lock().expect("room link") = (None, Some("房主拒绝了重新接入"));
+                show_link(
+                    &session.link,
+                    None,
+                    "房主拒绝了重新接入",
+                    LinkQualityState::Disabled,
+                );
                 return;
             }
             _ => {
-                *session.link.lock().expect("room link") = (None, Some("未能恢复房间连接"));
+                show_link(
+                    &session.link,
+                    None,
+                    "未能恢复房间连接",
+                    LinkQualityState::Disabled,
+                );
                 return;
             }
         };
+        monitor.switched(&relay, &next);
         relay = next;
         joined = next_channel;
         *session.stats.lock().expect("guest counters") = Arc::new(Stats::default());
-        *session.link.lock().expect("room link") = (Some(Arc::clone(&relay)), Some(reason));
+        show_link(
+            &session.link,
+            Some(&relay),
+            reason,
+            quality_state(*policy.borrow(), relay.path()),
+        );
     }
 }
