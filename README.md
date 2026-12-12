@@ -33,6 +33,14 @@ cargo build --release --locked --bins
 
 Vite 生成页面、脚本、样式及第三方组件许可。同步提交源码和构建产物，避免 Rust 嵌入旧界面。用 `cargo run --locked` 查看集成效果。
 
+集成测试使用 OpenSSL、Chrome 和上面构建的两个 Release 二进制。测试在回环地址临时启动中继、两个独立身份的客户端以及 TCP 和 UDP 回显服务。默认使用 macOS 的 Google Chrome，可通过 `CHROME_PATH` 指定本机浏览器可执行文件。复制邀请时用测试页内的替代剪贴板，避免改写系统剪贴板。
+
+```sh
+npm --prefix web run test:room
+```
+
+指定环境变量 `LINKER_SCREENSHOTS` 为截图目录可额外发送约 20 秒变速 TCP 流量并保存桌面和窄屏截图。该测试覆盖本机真实转发、曲线读数、在线调速、刷新、邀请控制和退出。跨网与游戏内兼容性另行验收。
+
 ## 旧版 Java
 
 [旧版源码](https://github.com/zedoCN/Linker/tree/legacy/java)和 [v2.1 发布包](https://github.com/zedoCN/Linker/releases/tag/jar)仍可访问。
