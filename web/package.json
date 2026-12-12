@@ -1,0 +1,30 @@
+{
+  "name": "linker-web",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:room": "node tests/room.mjs"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.91.0",
+    "pinia": "^3.0.4",
+    "reka-ui": "^2.12.0",
+    "uplot": "^1.6.32",
+    "vue": "^3.5.43"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^25.9.8",
+    "@vitejs/plugin-vue": "^6.0.9",
+    "playwright-core": "^1.65.2",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^7.3.6",
+    "vue-tsc": "^3.3.14"
+  }
+}
