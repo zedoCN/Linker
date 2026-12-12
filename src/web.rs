@@ -133,7 +133,7 @@ pub fn router(
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                    include_str!("app.css"),
+                    include_str!("../web/dist/app.css"),
                 )
             }),
         )
@@ -142,9 +142,13 @@ pub fn router(
             get(|| async {
                 (
                     [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                    include_str!("app.js"),
+                    include_str!("../web/dist/app.js"),
                 )
             }),
+        )
+        .route(
+            "/licenses.txt",
+            get(|| async { include_str!("../web/dist/licenses.txt") }),
         )
         .route("/api/status", get(status))
         .route("/api/events", get(events))
@@ -209,7 +213,7 @@ async fn index(State(app): State<Arc<App>>) -> Response {
     );
     (
         [(header::SET_COOKIE, cookie)],
-        Html(include_str!("index.html")),
+        Html(include_str!("../web/dist/index.html")),
     )
         .into_response()
 }
